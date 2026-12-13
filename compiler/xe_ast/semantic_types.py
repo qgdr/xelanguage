@@ -12,13 +12,24 @@ TypeResolver 是 Checker 的协作型 mixin，不是另一套独立检查器。�
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .access import view_type
+from .composition import CALL_SCALARS
 from .declaration_domains import resolve_declaration_domain
 from .language_policy import current_profile
 from .semantic_sync import SYNC_TYPES
 from .source import Source
 from .stdlib_io import IO_TYPE_ALIASES
 from .type_domains import Domain
-from .typesys import NONE, PRIMITIVES, STANDARD, UNIT, Type, callable_type, maybe, ptr
+from .typesys import (
+    CODE_SIGNATURE,
+    NONE,
+    PRIMITIVES,
+    STANDARD,
+    UNIT,
+    Type,
+    callable_type,
+    maybe,
+    ptr,
+)
 
 Node = dict[str, Any]
 
@@ -104,6 +115,10 @@ class TypeResolver:
                     dependencies(argument)
             elif kind == "PointerType":
                 dependencies(node["target"])
+            elif kind == "CodeSignature":
+                for parameter in node["parameters"]:
+                    dependencies(parameter)
+                dependencies(node["result"])
             elif kind == "UnionType":
                 dependencies(node["left"])
                 dependencies(node["right"])
@@ -236,6 +251,12 @@ class TypeResolver:
             if any(m not in {"mut", "unsafe"} | set(generics) for m in modifiers):
                 self.fail(node, "未知指针修饰符")
             return ptr(base, "mut" in modifiers, "unsafe" in modifiers)
+        if kind == "CodeSignature":
+            parameters = tuple(self.type_of(p, generics, self_type) for p in node["parameters"])
+            result = self.type_of(node["result"], generics, self_type)
+            if not parameters or any(t.name not in CALL_SCALARS for t in (*parameters, result)):
+                self.fail(node, "代码签名至少需要一个参数，参数和结果只接机器整数、bool 或 Unit")
+            return Type(CODE_SIGNATURE, (*parameters, result))
         if kind == "MaybeType":
             # None 是无负载结果标记，只在问号的错误附件内具有类型语法身份。
             # 它不是普通存储类型，不能通过 fn(x: None) 引入伪造的值类型。

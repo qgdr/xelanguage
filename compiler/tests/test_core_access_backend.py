@@ -62,6 +62,24 @@ ALIASES_AND_EMPTY = '''fn main()->Unit {
 
 
 class CoreAccessBackendTests(unittest.TestCase):
+    def test_moving_a_descriptor_keeps_other_copies_on_the_original_array(self):
+        self.execute("""fn main() -> Unit {
+            let[mut] a: Array[i32, 3] = [10,20,30];
+            let v: View[i32@[mut]] = a⟨1..3⟩[@[mut]];
+            let copy: View[i32@[mut]] = v;
+            let moved: View[i32@[mut]] << v;
+            copy⟦1⟧# = 73;
+            println("{} {} {}", moved⟦1⟧#, a⟦1⟧, copy⟦2⟧#);
+        }""", "73 73 30\n")
+
+    def test_index_is_saved_before_rhs_and_evaluated_exactly_once(self):
+        self.execute("""fn main() -> Unit {
+            let[mut] a: Array[i32, 2] = [10,20];
+            let[mut] i: usize = 0;
+            a⟦{ println("index"); i }⟧ = { println("value"); i = 1; 99 };
+            println("{} {} {}", a⟦0⟧, a⟦1⟧, i);
+        }""", "index\nvalue\n99 20 1\n")
+
     def generated(self, text):
         self.assertEqual(current_profile(), "core")
         source = Source(text, "coordinate-access.xe")

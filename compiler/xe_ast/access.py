@@ -28,17 +28,6 @@ def ungroup(node: dict[str, Any]) -> dict[str, Any]:
     return node
 
 
-def literal_index(node: dict[str, Any] | None) -> int | None:
-    """Only recognize literal evidence; never execute code or read storage."""
-    if node is None:
-        return None
-    node = ungroup(node)
-    if (node["kind"] == "Literal" and node.get("literal_kind") == "INTEGER"
-            and type(node.get("value")) is int):
-        return node["value"]
-    return None
-
-
 def view_type(pointer: Type) -> Type:
     """P is the complete location-result pointer, not its element type."""
     return Type(VIEW_NAME, (pointer,))

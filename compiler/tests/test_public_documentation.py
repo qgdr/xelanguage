@@ -48,7 +48,8 @@ CHAPTERS = (
 class PublicDocumentationTests(unittest.TestCase):
     def examples(self):
         pages = [("README.md", ("42\n", "hello hello\n", "99 99\n", "42\n")),
-                 ("docs/getting-started.md", ("hello, Xe: 42\n",))]
+                 ("docs/getting-started.md", ("hello, Xe: 42\n",)),
+                 ("docs/function-composition.md", ("8 8 4 6\n8 8 10\n", "42 42\n"))]
         pages.extend((f"docs/language/{name}", (output,)) for name, output in CHAPTERS)
         samples = []
         for name, outputs in pages:
@@ -59,7 +60,7 @@ class PublicDocumentationTests(unittest.TestCase):
             for (line, code), output in zip(blocks, outputs, strict=True):
                 self.assertTrue(code.strip())
                 samples.append((name, line, code, output))
-        self.assertEqual(len(samples), 24)
+        self.assertEqual(len(samples), 26)
         return samples
 
     def test_all_public_samples_parse_check_and_generate_c_without_warnings(self):
@@ -106,7 +107,7 @@ class PublicDocumentationTests(unittest.TestCase):
             "README.md", "RELEASE.md", "CHANGELOG.md", "examples/README.md",
             "examples/core/README.md", "examples/dependency-planner/README.md",
             "docs/README.md", "docs/language.md", "docs/getting-started.md", "docs/cli.md",
-            "docs/support.md", "docs/releases.md", "docs/documentation.md",
+            "docs/support.md", "docs/releases.md", "docs/documentation.md", "docs/function-composition.md",
         }
         self.assertEqual({name for name in files if name.endswith(".md")}, expected)
         self.assertEqual({p.name for p in (ROOT / "docs/language").glob("*.md")},

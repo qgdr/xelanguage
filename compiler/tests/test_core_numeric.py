@@ -77,6 +77,17 @@ class CoreNumericTests(unittest.TestCase):
         self.rejected("fn main()->Unit{let x:i8=2*(100-1);}", "XE-NUM-0001")
         self.rejected("fn div(x:i32)->i32{x/0} fn main()->Unit{}", "XE-NUM-0002")
 
+    def test_branch_handlers_get_the_same_width_as_direct_integer_expressions(self):
+        prefix = "enum Flag { On, Off, } fn main()->Unit { let n:u8=Flag::On ? { Flag::On :> () -> "
+        suffix = ", else :> () -> 0, }; }"
+        for expr in ("255 + 1", "(255 + 1) - 1", "{ (128 * 2) / 2 }",
+                     "if true { 255 + 1 } else { 1 }"):
+            with self.subTest(expr=expr):
+                self.rejected(prefix + expr + suffix, "XE-NUM-0001")
+        self.rejected(prefix + "1 % (2 - 2)" + suffix, "XE-NUM-0002")
+        self.accepted(prefix + "255 - 1" + suffix)
+        self.accepted(prefix + "{ return; }" + suffix)
+
     def test_no_integer_widening_and_no_unreviewed_operator_defaults(self):
         self.rejected("fn main()->Unit{let a:u8=1;let b:i32=2;let c:i32=a+b;}", "XE-TYPE-0001")
         self.rejected("fn main()->Unit{let a:u8=1;let b:i32=2;let c:bool=a==b;}", "XE-TYPE-0001")

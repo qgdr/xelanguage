@@ -1,7 +1,7 @@
 """单文件语义检查：名称、类型、初始化、所有权和普通指针风险提示。
 
 这是 AST 上的参考检查器，不生成代码。每个函数至多报告一个主错误，继续检查其他函数。
-未知地址风险保留 warning；默认 core 拒绝静态已知的本地来源逃逸。
+未知地址风险默认保留 warning，严格模式阻断编译。两种模式都拒绝已知的本地来源逃逸。
 这不把普通指针当作独占借用，也不证明内存安全。类型、写权限和资源
 所有权错误仍然阻止编译。标准库接口有明确白名单。
 """
@@ -12,11 +12,18 @@ from dataclasses import field as dataclass_field
 from itertools import product
 from typing import Any, NoReturn
 
-from .access import AccessPlan, literal_index, ungroup, view_type
+from .access import AccessPlan, ungroup, view_type
 from .admission import validate_core_source
+from .composition import (
+    CALL_SCALARS,
+    CompositionInfo,
+    CompositionStage,
+    is_code_pointer,
+)
 from .core_branches import CoreBranchArm, plan_core_branch
+from .core_numeric import validate_static_integer
 from .formatting import format_argument_issue, format_field_issue, parse_format_template
-from .language_policy import current_profile, language_profile
+from .language_policy import current_profile, language_profile, strict_lifetimes
 from .parser import parse_source
 from .patterns import SelectorCase, covered, literal_key
 from .semantic_globals import GlobalChecker
@@ -32,6 +39,7 @@ from .type_domains import Domain
 from .type_relations import legacy_compatible
 from .typesys import (
     BOOL,
+    CODE_SIGNATURE,
     CONVERSION_ERROR,
     FILE,
     I32,
@@ -82,6 +90,8 @@ class Value:
     writable: bool | None = None
     # 待定整数表达式中的原始字面量，待上下文确定数值类型后逐个检查。
     literal_sources: tuple[tuple[Node, int], ...] = ()
+    # Coordinates travel with the descriptor, not its previous variable.
+    view_domain: tuple[int, int] | None = None
 
 
 @dataclass
@@ -104,6 +114,7 @@ class Binding:
     # Core immutable boxes permit their first initialization, not a second
     # initialization merely because a move made the box empty again.
     ever_initialized: bool = True
+    view_domain: tuple[int, int] | None = None
 
 
 @dataclass
@@ -115,6 +126,11 @@ class LoopContext:
     """
     label: str | None
     condition_transfers: set[str] | None = None
+    # Core snapshots the false condition and each break *at the jump*.
+    # Their states would be lost when an if/branch discards its Never arms.
+    exits: list[dict[int, Binding]] = dataclass_field(default_factory=list)
+    continues: list[dict[int, Binding]] = dataclass_field(default_factory=list)
+    outer_move: Node | None = None
 
 
 @dataclass
@@ -247,6 +263,9 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         self.instance_limit = 256
         self.type_substitutions: dict[str, Type] = {}
         self.closures: dict[Type, ClosureInfo] = {}
+        self.compositions: dict[Type, CompositionInfo] = {}
+        self.code_addresses: dict[int, str] = {}
+        self.core_pipe_inputs: dict[tuple[int, int], str] = {}
         self.closure_call_modes: dict[int, str] = {}
         self._closure_bindings: dict[int, int] = {}
         self._closure_mode = "read"
@@ -276,6 +295,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     "value": self.type_node(type_.args[0], span), "error": error}
         if type_.name == "fn":
             return {"kind": "FunctionType", "span": span,
+                    "parameters": [self.type_node(t, span) for t in type_.args[:-1]],
+                    "result": self.type_node(type_.args[-1], span)}
+        if type_.name == CODE_SIGNATURE:
+            return {"kind": "CodeSignature", "span": span,
                     "parameters": [self.type_node(t, span) for t in type_.args[:-1]],
                     "result": self.type_node(type_.args[-1], span)}
         if type_.name == "tuple":
@@ -523,22 +546,85 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         return rendered
 
     def warn_pointer(self, value, message, code="XE-PTR-0001"):
-        """风险注记不改变 ABI，不升级为错误，也不延长对象的生存时间。"""
+        """严重程度只影响是否允许编译，不改变来源分析、类型布局或对象生存时间。"""
         if self.carries_borrow(value.type):
             value.type = mark_unsafe(value.type)
             self.record_type(value.node, value.type)
-            if value.access_uid is not None:
+            # Core 只标记本次读出的量。经 q# 读出 p 时，未知的是 p 的
+            # 目标，不能连带把 q 盒子里的地址永久标成 unsafe。
+            if value.access_uid is not None and current_profile() != "core":
                 binding = self.by_uid(value.access_uid)
                 if binding and self.carries_borrow(binding.type):
                     self.mark_binding_unsafe(binding)
         span = value.node["span"]
-        key = (code, span["start"]["offset"], span["end"]["offset"], message, self.source_of(value.node).filename)
+        key = (code, span["start"]["offset"], span["end"]["offset"], self.source_of(value.node).filename)
+        if current_profile() == "core":
+            # 一次失效读会给表达式附上 unsafe，随后的 # 不能把这个派生
+            # 注记作为第二个独立问题再报告一次。
+            if code == "XE-PTR-0003" and ("XE-PTR-0002", *key[1:]) in self._warning_keys:
+                return value
+        else:
+            key += (message,)
         if self._report_warnings and key not in self._warning_keys:
             self._warning_keys.add(key)
-            self.warnings.append(Diagnostic(self.source_of(value.node), key[1], key[2], message, code,
-                "已自动标记 unsafe；仍可编译。请确保访问时地址、对象及边界有效。",
-                severity="warning", inferred_type=self.display_type(value.type)))
+            strict = current_profile() == "core" and strict_lifetimes()
+            if strict:
+                hint = "严格生命周期检查无法确认目标有效。请保持目标已初始化并存活，或在访问前重新取得有效地址。"
+            elif current_profile() == "core":
+                hint = "请确保访问时地址、对象及边界有效。此风险在 --strict-lifetimes 下会阻止编译。"
+            else:
+                hint = "已自动标记 unsafe；仍可编译。请确保访问时地址、对象及边界有效。"
+            destination = self.diagnostics if strict else self.warnings
+            destination.append(Diagnostic(self.source_of(value.node), key[1], key[2], message, code,
+                hint, severity="error" if strict else "warning", inferred_type=self.display_type(value.type)))
         return value
+
+    def check_live_targets(self, value, origins, *, access=False):
+        """在实际使用点检查盒子。分支合流取所有可达来源，不能只看 place 的代表 UID。
+
+        access 表示正在访问目标本身，例如 p# = rhs。即使写入的量是整数，
+        也必须检查目标。普通量转换只对仍携带地址的结果执行此检查。
+        """
+        if not origins or not (access or self.carries_borrow(value.type)):
+            return
+        for uid, _ in origins:
+            reason = self.invalid_roots.get(uid)
+            label = "所指存储"
+            if current_profile() == "core":
+                owner = self.by_uid(uid)
+                if owner is not None and uid not in self.temporary_sources:
+                    # 在另一条已 return 的路径上发生的移动不影响本路径。
+                    # 整体重新初始化也会恢复同一盒子。外部形参来源没有本地盒子。
+                    label = f"目标盒子 {owner.name} "
+                    reason = ("在可达路径上已被移空" if owner.moved or owner.moved_fields
+                              else "可能尚未初始化" if not owner.initialized else None)
+            if reason:
+                if access and value.node["kind"] == "Dereference":
+                    # 写前复查只补报右侧求值期间发生的失效。若定位时已经
+                    # 报过同一次无效访问，就不要再把整个 p# 标一遍。
+                    operand = ungroup(value.node["operand"])
+                    span = operand["span"]
+                    key = ("XE-PTR-0002", span["start"]["offset"], span["end"]["offset"],
+                           self.source_of(operand).filename)
+                    if key in self._warning_keys:
+                        return
+                self.warn_pointer(value, label + reason + "，地址或视图可能失效", "XE-PTR-0002")
+                return
+
+    def check_pointer_access(self, pointer):
+        """显式 # 与通过一层指针访问字段、调用方法共用风险检查。"""
+        if has_unsafe(pointer.type):
+            self.warn_pointer(pointer, "正在访问带 unsafe 风险注记的指针目标", "XE-PTR-0003")
+
+    def check_call_targets(self, values):
+        """只在调用能够开始时复查暂存的地址量。后续实参可能提前 return。"""
+        if current_profile() != "core" or any(v.type == NEVER for v in values):
+            return
+        for value in values:
+            self.check_live_targets(value, value.origins)
+            # 被调用者只看到形参声明，不能靠省略 unsafe 洗掉实参上的风险。
+            if value.type.name == "ptr":
+                self.check_pointer_access(value)
 
     def mark_binding_unsafe(self, binding):
         binding.type = mark_unsafe(binding.type)
@@ -554,6 +640,11 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             self._closure_invalidated.add(self._closure_bindings[uid])
         self._closure_external_invalidated.update(self._closure_external_roots.get(uid, ()))
         self.invalid_roots[uid] = reason
+        if current_profile() == "core" and (owner := self.by_uid(uid)) and owner.moved:
+            # 后面是否真的使用别名由到达该使用点的状态决定。按源码偏移
+            # 猜测最后一次使用会把互斥分支和覆盖旧指针混在一起。
+            # 尚未开始的调用统一由 check_call_targets 检查。
+            return
         for argument in self.pending_arguments:
             if self.carries_borrow(argument.type) and any(root == uid for root, _ in argument.origins):
                 self.warn_pointer(argument,
@@ -577,6 +668,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             "arguments": []})
 
     def copyable(self, type_: Type, visited=None) -> bool:
+        if (composition := self.compositions.get(type_)) is not None:
+            return composition.copyable
         if type_.name in PRIMITIVES | {"$integer", "fn", "None", "ConversionError", "AllocError"} | SYNC_MARKERS:
             return True
         if type_.name in self.copy_generics:
@@ -595,6 +688,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         return self.find_trait_implementation(type_, Type("Copy"), visited) is not None
 
     def carries_borrow(self, type_: Type, visited=None) -> bool:
+        if is_code_pointer(type_):
+            # The entry is static. T@@ still points at a data box and follows
+            # the normal lifetime rules for that box.
+            return False
         if type_.name in {"ptr", "str", "Slice", "SliceMut", VIEW_NAME, "closure", "Bytes", "Chars"}:
             return True
         if type_.name in (visited or set()):
@@ -769,7 +866,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         try:
             # Parsing is not the only entry: module clients may provide an AST.
             # Revalidate before collecting declarations or generating side tables.
-            validate_core_source(self.source, self.tree)
+            self.core_pipe_inputs = validate_core_source(self.source, self.tree)
             self.collect()
             from .generic_core import check_core_templates
             check_core_templates(self)
@@ -944,6 +1041,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 binding.moved = any(b.moved for b in states)
                 binding.moved_fields = set().union(*(b.moved_fields for b in states))
                 binding.origins = tuple(set().union(*(set(b.origins) for b in states)))
+                binding.view_domain = (states[0].view_domain if all(
+                    b.view_domain == states[0].view_domain for b in states) else None)
                 for state in states:
                     binding.type = merge_unsafe(binding.type, state.type)
                 self.record_type(binding.node, binding.type, binding.name)
@@ -983,10 +1082,18 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             binding = self.by_uid(uid)
             if binding:
                 self.loan(((uid, True),), value.node, exclude=value.access_uid)
-                if self.loop_depths and any(binding is b for scope in self.scopes[:self.loop_depths[-1]+1]
-                                            for b in scope.values()):
-                    self.fail(value.node, "循环内不能反复移动外层资源", "XE-MOVE-0003",
-                              "使用借用，或在进入循环前转交给拥有迭代器")
+                if self.loop_depths:
+                    source_depth = self.local_scope_depth(uid)
+                    # Breaking the inner loop need not exit the outer one.
+                    # Check every header that could revisit this same box.
+                    for target, depth in zip(self.loop_targets, self.loop_depths):
+                        if source_depth is None or source_depth > depth:
+                            continue
+                        if current_profile() != "core":
+                            self.fail(value.node, "循环内不能反复移动外层资源", "XE-MOVE-0003",
+                                      "使用借用，或在进入循环前转交给拥有迭代器")
+                        if target.outer_move is None:
+                            target.outer_move = value.node
                 if fields:
                     ancestor = binding.type
                     for part in fields:
@@ -1098,7 +1205,6 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         if not self.compatible(value.type, target):
             self.fail(value.node, f"类型不匹配：需要 {target}，实际为 {value.type}", "XE-TYPE-0001")
         if current_profile() == "core" and target.name in NUMERIC - {"f32", "f64"}:
-            from .core_numeric import validate_static_integer
             validate_static_integer(self, value.node, target)
         if value.type == INT_LITERAL and target.name in NUMERIC:
             for source_node, number in value.literal_sources:
@@ -1164,9 +1270,13 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 # target of the pointer stored there. Until projected return/
                 # retention summaries exist, retain a visible risk annotation.
                 self.warn_pointer(value, "从未知外部指针槽、字段或数组元素读取含地址量，其真正目标来源无法确认", "XE-PTR-0003")
+        if current_profile() == "core":
+            # q## 中 q# 首先定位指针盒子。只有读出其中的地址量后，
+            # 才能检查最终目标；字段和 Array 元素读出遵循相同规则。
+            self.check_live_targets(value, origins)
         return Value(merge_unsafe(target, value.type), value.node, value.place, origins, value.borrowed,
                      value.access_uid, value.literal, value.writable,
-                     value.literal_sources if target == INT_LITERAL else ())
+                     value.literal_sources if target == INT_LITERAL else (), view_domain=value.view_domain)
 
     def common(self, values, node):
         usable = [v for v in values if v.type != NEVER]
@@ -1191,8 +1301,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     self.convert(value, type_)
         origins = tuple(set().union(*(set(v.origins) for v in usable)))
         sources = tuple(source for value in usable for source in value.literal_sources)
+        domain = usable[0].view_domain
         return Value(type_, node, origins=origins,
-                     literal_sources=sources if type_ == INT_LITERAL else ())
+                     literal_sources=sources if type_ == INT_LITERAL else (),
+                     view_domain=domain if all(v.view_domain == domain for v in usable) else None)
 
     def result_context(self, expected, previous):
         if expected is not None:
@@ -1225,16 +1337,19 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         This is a local completion boundary, not a general reachability/CFG
         analysis, and deliberately leaves the existing other state checks alone.
         """
-        saved = ([(target, target.condition_transfers, set(target.condition_transfers))
-                  for target in self.loop_targets if target.condition_transfers is not None]
-                 if not reachable else [])
+        saved = [] if reachable else [
+            (target, None if target.condition_transfers is None else set(target.condition_transfers),
+             len(target.exits), len(target.continues), target.outer_move)
+            for target in self.loop_targets
+        ]
         try:
             yield
         finally:
-            for target, transfers, previous in saved:
-                transfers.clear()
-                transfers.update(previous)
+            for target, transfers, count, continues, move in saved:
                 target.condition_transfers = transfers
+                del target.exits[count:]
+                del target.continues[continues:]
+                target.outer_move = move
 
     @contextmanager
     def temporary_mode(self, enabled):
@@ -1290,6 +1405,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     self.declare(statement["name"], annotation, statement, statement["mutable"], False)
                     continue
                 value = self.initializer_value(statement["value"], annotation)
+                if (bound := statement.get("bound")) is not None:
+                    self.check_composition_bound(bound, value.type)
                 if self.unresolved(value.type):
                     self.fail(statement, "不能确定枚举的成功/错误类型，请添加完整类型注解")
                 if statement["operator"] == "=" and not self.copyable(value.type):
@@ -1299,7 +1416,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     self.fail(statement, f"{value.type} 是 Copy 值，使用 =；<< 只用于转移所有权", "XE-OWN-0001")
                 if statement["operator"] == "<<":
                     self.consume(value, explicit=True)
-                self.declare(statement["name"], value.type, statement, statement["mutable"], origins=value.origins)
+                binding = self.declare(statement["name"], value.type, statement, statement["mutable"],
+                                       origins=value.origins)
+                if not binding.mutable:
+                    binding.view_domain = value.view_domain
                 terminated = value.type == NEVER
             elif kind == "Assignment":
                 with self.temporary_mode(False):
@@ -1318,6 +1438,11 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 target = self.loop_target(statement)
                 if target.condition_transfers is not None:
                     target.condition_transfers.add(kind)
+                if current_profile() == "core":
+                    if kind == "Break":
+                        target.exits.append(deepcopy(self.bindings()))
+                    else:
+                        target.continues.append(deepcopy(self.bindings()))
                 terminated = True
             else:
                 expression = statement["expression"]
@@ -1337,7 +1462,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             self.consume(result)
             # 值已经转交给块结果，外层不能再次移动原局部名字。
             result = Value(result.type, result.node, origins=result.origins,
-                           literal=result.literal, literal_sources=result.literal_sources)
+                           literal=result.literal, literal_sources=result.literal_sources,
+                           view_domain=result.view_domain)
         else:
             result = Value(UNIT, node)
         local_ids = {b.uid for b in self.scopes[-1].values()}
@@ -1450,6 +1576,37 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 return False
             type_ = type_.args[0]
 
+    def recheck_direct_owner(self, node, value: Value, *, writing=False):
+        """Recheck an inline path after a selector or RHS may have moved its owner.
+
+        Follow the already evaluated path, never infer the index a second time.
+        An explicit dereference stops the walk. An implicit pointer field access
+        also has a different root UID. Such aliases keep their pointer diagnostics.
+        """
+        leaf = ungroup(node)
+        if value.place is None or (writing and leaf["kind"] == "Name"):
+            # A whole-box write can (re)initialize its target.
+            return
+        root = leaf
+        while root["kind"] in {"FieldAccess", "Index", "BracketApply"}:
+            root = ungroup(root["target"] if root["kind"] == "Index" else root["object"])
+        if root["kind"] != "Name" or len(root["path"]["parts"]) != 1:
+            return
+        owner = self.lookup(root["path"]["parts"][0], root, read=False)
+        uid, path = value.place
+        if owner.uid != uid:
+            return
+        if owner.moved:
+            self.fail(node, f"{owner.name} 已移动或在某条分支中移动", "XE-MOVE-0001")
+        if not owner.initialized:
+            self.fail(node, f"{owner.name} 可能尚未初始化", "XE-INIT-0001")
+        # Legacy may reinitialize an exactly moved field. An element write
+        # cannot rebuild the containing field, even if the field paths match.
+        replaces_field = writing and leaf["kind"] == "FieldAccess"
+        if any(path[:len(moved)] == moved and not (replaces_field and moved == path)
+               for moved in owner.moved_fields):
+            self.fail(node, "目标的父资源已经移动", "XE-MOVE-0001")
+
     def assignment(self, node) -> Value:
         operator = node["operator"]
         target_node = node["right"] if operator == ">>" else node["left"]
@@ -1465,20 +1622,24 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                               "分步构造未初始化struct字段的状态合同尚未接入；请先完整构造对象",
                               "XE-CORE-0002")
         target = self.place(target_node, read=False)
+        if target.type == NEVER and current_profile() == "core":
+            # A returning selector produced no target; the RHS is not reached.
+            return target
         binding = self.by_uid(target.place[0]) if target.place else None
-        initializing = bool(binding and not binding.initialized and target.place and not target.place[1])
-        if (current_profile() == "core" and binding and target.place is not None
-                and not target.borrowed and not target.place[1]):
-            # A moved immutable box is empty, but has already had its one
-            # initialization. Do not grant new write permission from emptiness.
-            initializing = not binding.ever_initialized
-            if (initializing and not binding.mutable and self.loop_depths
+        direct = target.place is not None and not target.borrowed and not target.place[1]
+        if current_profile() == "core":
+            # Only a direct box can use the first-initialization exception.
+            # Moving the target of p cannot grant write access through p#.
+            initializing = bool(direct and binding and not binding.ever_initialized)
+            if (initializing and binding and not binding.mutable and self.loop_depths
                     and any(binding is candidate for scope in self.scopes[:self.loop_depths[-1] + 1]
                             for candidate in scope.values())):
                 self.fail(target_node,
                           "循环回边中的外层不可变首次初始化尚未接入完整路径分析",
                           "XE-CORE-0002",
                           "将每轮变量声明放入循环体，或明确使用 let[mut]；不猜测循环只执行一次。")
+        else:
+            initializing = bool(binding and not binding.initialized and target.place and not target.place[1])
         if not initializing and not self.mutable_place(target):
             self.fail(target_node, "不能修改不可变绑定或只读指针", "XE-MUT-0001")
         self.note_closure_access(target, "mut")
@@ -1486,13 +1647,15 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         # The write and its state transition only happen after the RHS finishes.
         if value.type == NEVER:
             return value
-        if (current_profile() == "core" and binding and target.place is not None
-                and not target.borrowed and not target.place[1]
-                and not binding.mutable and binding.ever_initialized):
-            # The RHS may itself have initialized the target. Check its actual
-            # state now rather than installing a second value in a read-only
-            # box based on the pre-RHS snapshot.
-            self.fail(target_node, "不可变绑定已完成初始化，不能再次写入", "XE-MUT-0001")
+        if current_profile() == "core" and target.place is not None:
+            # A branch join may have replaced the Binding objects. The UID
+            # still denotes the same box, now with the post-RHS state.
+            binding = self.by_uid(target.place[0])
+            if direct and binding:
+                initializing = not binding.ever_initialized
+                if not binding.mutable and not initializing:
+                    self.fail(target_node, "不可变绑定已完成初始化，不能再次写入", "XE-MUT-0001")
+        self.recheck_direct_owner(target_node, target, writing=True)
         destination_bindings = [binding] if binding is not None else []
         if current_profile() == "core" and target.borrowed and self.carries_borrow(target.type):
             # A conditional pointer may identify several destination boxes.
@@ -1509,29 +1672,6 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             destination_bindings = [candidate for candidate in candidates if candidate is not None]
         for destination in destination_bindings:
             self.reject_short_store(value, destination, target_node)
-        # The target was checked before evaluating the RHS, but a nested place
-        # still needs its owner afterwards.  Reinitializing an entire variable
-        # (or an exactly moved field) is legal; indexing into a moved owner is
-        # not.  This is an ownership check for a directly named aggregate, not
-        # an exclusive-borrow rule for ordinary pointers or captured aliases.
-        leaf = target_node
-        while leaf["kind"] == "Group":
-            leaf = leaf["expression"]
-        root = leaf
-        while root["kind"] in {"Group", "FieldAccess", "BracketApply"}:
-            root = root["expression"] if root["kind"] == "Group" else root["object"]
-        if (value.type != NEVER and leaf["kind"] != "Name" and target.place and binding
-                and root["kind"] == "Name" and len(root["path"]["parts"]) == 1
-                and self.lookup(root["path"]["parts"][0], root, read=False).uid == binding.uid):
-            if not binding.initialized:
-                self.fail(target_node, f"{binding.name} 可能尚未初始化", "XE-INIT-0001")
-            if binding.moved:
-                self.fail(target_node, f"{binding.name} 已移动或在某条分支中移动", "XE-MOVE-0001")
-            path = target.place[1]
-            if any(path[:len(moved)] == moved and
-                   (moved != path or leaf["kind"] == "BracketApply")
-                   for moved in binding.moved_fields):
-                self.fail(target_node, "目标的父资源已经移动", "XE-MOVE-0001")
         if binding and binding.uid in self.static_roots and any(
                 uid not in self.static_roots for uid, _ in value.origins):
             # 即便写在自己的函数体里，这些地址会在函数返回后留在全局对象中。
@@ -1570,6 +1710,9 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                       else "不能把资源传递给自身", "XE-MOVE-0001")
         if operator != "=":
             self.consume(value, explicit=True)
+        if current_profile() == "core" and target.borrowed:
+            # 定位和写入之间，右侧可能移走目标，甚至直接把它交给本次写入。
+            self.check_live_targets(target, target.origins, access=True)
         if target.borrowed and not initializing and not self.copyable(target.type):
             # 写穿捕获别名或普通指针会替换外部资源，而非闭包环境字段。
             for uid in {uid for uid, _ in target.origins}:
@@ -1591,6 +1734,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 binding.origins = tuple(set(binding.origins + value.origins))
             else:
                 binding.origins = value.origins
+                if not binding.mutable:
+                    binding.view_domain = value.view_domain
             binding.type = merge_unsafe(binding.type, value.type)
             self.record_type(binding.node, binding.type, binding.name)
             if target.place[1]:
@@ -1681,9 +1826,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             # missing Maybe branch, even when the parent's result is concrete.
             self.fail(node, "不能确定枚举的成功/错误类型，请添加完整类型注解",
                       hint="在接收变量、参数或返回值上提供完整结果类型；泛型调用可显式填写类型实参")
-        invalid = [self.invalid_roots[uid] for uid, _ in value.origins if uid in self.invalid_roots]
-        if invalid and self.carries_borrow(value.type):
-            self.warn_pointer(value, "所指存储" + invalid[0] + "，地址或视图可能失效", "XE-PTR-0002")
+        self.check_live_targets(value, value.origins)
         self.record_type(node, value.type)
         return value
 
@@ -1722,6 +1865,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     self.loan(((binding.uid, False),), node, exclude=binding.uid)
                 return Value(binding.type, node, (binding.uid, ()), binding.origins,
                              borrowed=binding.capture_borrowed, access_uid=binding.uid,
+                             view_domain=binding.view_domain,
                              writable=binding.capture_writable if binding.capture_borrowed else None)
             if name in self.functions:
                 signature = self.functions[self.call_targets.get(id(node), name)]
@@ -1797,7 +1941,13 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             return self.range_access(node)
         if kind == "ViewConstruct":
             return self.range_access(node, construct=True)
+        if kind == "Composition":
+            return self.infer_composition(node)
         if kind == "Borrow":
+            if current_profile() == "core" and (entry := self.code_entry_name(node["operand"])) is not None:
+                type_ = self.entry_signature(entry, node)
+                self.code_addresses[id(node)] = entry
+                return Value(ptr(type_), node)
             value = self.place(node["operand"])
             if current_profile() == "core" and value.type == NEVER:
                 # Address-taking is strict in the place computation. A source
@@ -1805,6 +1955,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 # address; do not turn that already exiting path into a false
                 # "cannot take an address" error.
                 return Value(NEVER, node)
+            if value.type.name == CODE_SIGNATURE:
+                return Value(ptr(value.type), node)
             if value.place is None:
                 self.fail(node, "只能对有存储位置的变量、字段或解引用取地址", "XE-BORROW-0001")
             mods = [m["name"] for m in node["modifiers"]]
@@ -1837,8 +1989,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             # containing a pointer, read that quantity first; its pointee is
             # not the pointer box itself (slot## versus slot#@).
             pointer = self.convert(pointer, pointer.type)
-            if has_unsafe(pointer.type):
-                self.warn_pointer(pointer, "正在解引用带 unsafe 风险注记的指针", "XE-PTR-0003")
+            self.check_pointer_access(pointer)
             self.loan(pointer.origins, node, exclude=pointer.access_uid)
             root = pointer.origins[0][0] if pointer.origins else None
             target_type = pointer.type.args[0]
@@ -1857,6 +2008,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                 # stored pointee provenance before selecting the next box.
                 # Borrow still operates on the original field place directly.
                 value = self.convert(value, value.type)
+                self.check_pointer_access(value)
                 value.borrowed = False  # Already read as a pointer quantity.
             base = value.type.args[0] if value.type.name == "ptr" else value.type
             borrowed = value.borrowed or value.type.name == "ptr"
@@ -2018,7 +2170,6 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                            literal_sources=sources if value.type == INT_LITERAL else ())
             target = value_expected
             if current_profile() == "core" and result.type.name in NUMERIC - {"f32", "f64"}:
-                from .core_numeric import validate_static_integer
                 validate_static_integer(self, node, result.type)
             return self.convert(result, target) if target and target.name in NUMERIC else result
         if kind == "ComparisonChain":
@@ -2105,7 +2256,6 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             if node["operator"] == "%" and common.type.name in {"f32", "f64"}:
                 self.fail(node, "% 只用于整数余数；浮点余数接口尚未设计", "XE-TYPE-0004")
             if current_profile() == "core" and common.type.name in NUMERIC - {"f32", "f64"}:
-                from .core_numeric import validate_static_integer
                 validate_static_integer(self, node, common.type)
             return self.strict_result(Value(common.type, node, literal_sources=common.literal_sources),
                                       [left, right])
@@ -2158,6 +2308,11 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     resolved = self.signature_target(handler["target"])
                     if resolved and not resolved[0].generics and len(resolved[0].parameters) == 1:
                         context = substitute(resolved[0].parameters[0], resolved[1])
+                    else:
+                        span = handler["span"]
+                        parameter = self.core_pipe_inputs.get((span["start"]["offset"], span["end"]["offset"]))
+                        if parameter is not None:
+                            context = Type(parameter)
                 elif len(handler["parameters"]) == 1 and handler["parameters"][0]["type"] is not None:
                     context = self.type_of(handler["parameters"][0]["type"])
             value = self.infer(node["input"], context)
@@ -2248,6 +2403,8 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
 
     def signature_target(self, node):
         """解析函数名或类型关联函数，返回模板及由类型限定名确定的代入。"""
+        if current_profile() == "core":
+            node = ungroup(node)
         if node["kind"] == "Name":
             name = "::".join(node["path"]["parts"])
             if any(name in scope for scope in self.scopes):
@@ -2372,6 +2529,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         finally:
             self.temporary_loans = saved
             del self.pending_arguments[pending_start:]
+        self.check_call_targets(values)
         return values
 
     def box_constructor(self, owner, node):
@@ -2381,8 +2539,90 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             return Value(NEVER, node)
         return Value(maybe(owner, Type("AllocError")), node, origins=values[0].origins)
 
+    def code_entry_name(self, node: Node) -> str | None:
+        node = ungroup(node)
+        if node["kind"] != "Name" or len(node["path"]["parts"]) != 1:
+            return None
+        name = node["path"]["parts"][0]
+        if name in self.functions and not any(name in scope for scope in self.scopes):
+            return name
+        return None
+
+    def entry_signature(self, name: str, node: Node) -> Type:
+        function = self.functions[name]
+        self.member_access(function.node, node)
+        types = (*function.parameters, function.result)
+        if (function.generics or function.node["body"] is None or not function.parameters
+                or any(t.name not in CALL_SCALARS for t in types)):
+            self.fail(node, "复合阶段或可取址入口须是已定义的具名函数，且至少有一个参数，签名使用整数、bool 或 Unit",
+                      "XE-COMPOSE-0001")
+        return Type(CODE_SIGNATURE, types)
+
+    def infer_composition(self, node: Node) -> Value:
+        stages: list[CompositionStage] = []
+        captures: list[tuple[str, Type]] = []
+
+        def walk(expression: Node) -> tuple[tuple[Type, ...], Type, list[int]]:
+            term = ungroup(expression)
+            if term["kind"] == "Composition":
+                # Even reverse composition obtains the left operand first.
+                first = walk(term["left"])
+                second = walk(term["right"])
+                if term["operator"] == "<∘":
+                    first, second = second, first
+                parameters, delivered, order = first
+                required, result, next_order = second
+                if len(required) != 1:
+                    self.fail(term, "只有第一个执行的阶段可以接收多个参数，后续阶段只接收上一阶段的一个结果",
+                              "XE-COMPOSE-0001")
+                if delivered != required[0]:
+                    self.fail(term, f"复合的上一阶段返回 {delivered}，下一阶段需要 {required[0]}",
+                              "XE-COMPOSE-0001")
+                order.extend(next_order)
+                return parameters, result, order
+
+            entry = self.code_entry_name(term)
+            capture = None
+            closure = None
+            if entry is not None:
+                signature = self.entry_signature(entry, term)
+                self.record_type(expression, signature)
+            else:
+                value = self.infer(expression)
+                if is_code_pointer(value.type):
+                    signature = value.type.args[0]
+                elif value.type in self.compositions and self.copyable(value.type):
+                    closure = signature = value.type
+                else:
+                    self.fail(expression, "复合阶段需要具名函数、一级代码指针量或可复制的复合闭包",
+                              "XE-COMPOSE-0001")
+                # Even an empty environment must be read-checked above. Only
+                # a plain name has no effects that would be lost by elision.
+                if closure is None or term["kind"] != "Name" or self.closures[closure].captures:
+                    captured = self.convert(value, value.type)
+                    capture = f"stage_{len(stages)}"
+                    captures.append((capture, captured.type))
+            parameters, result = signature.args[:-1], signature.args[-1]
+            index = len(stages)
+            stages.append(CompositionStage(expression, result, entry, capture, closure))
+            return parameters, result, [index]
+
+        parameters, result, order = walk(node)
+        type_ = callable_type(parameters, result, capture=True, identity=id(node))
+        self.closures[type_] = ClosureInfo(node, tuple(captures), parameters, result)
+        copyable = all(self.copyable(field_type) for _, field_type in captures)
+        self.compositions[type_] = CompositionInfo(tuple(stages), tuple(order), copyable)
+        return Value(type_, node)
+
+    def check_composition_bound(self, bound: Node, actual: Type) -> None:
+        parameters = tuple(self.type_of(p) for p in bound["parameters"])
+        expected = (*parameters, self.type_of(bound["result"]))
+        if actual not in self.compositions or actual.args != expected:
+            self.fail(bound, f"复合闭包与局部上界的输入和输出不匹配，实际为 {actual}",
+                      "XE-COMPOSE-0001")
+
     def call(self, node, expected=None):
-        callee = node["callee"]
+        callee = ungroup(node["callee"]) if current_profile() == "core" else node["callee"]
         if callee["kind"] == "FieldAccess":
             return self.method(callee, node["arguments"], node)
         if callee["kind"] == "BracketApply":
@@ -2453,40 +2693,17 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             self.fail(node, "旧 Call 定位已取消；请使用 a⟦i⟧ 或 w⟦i⟧", "XE-CORE-0001")
         return self.invoke(function, node["arguments"], node)
 
-    def access_domain(self, source):
-        """Recover only stable facts; mutable descriptors may be rebound.
-
-        Bounds belong to view values, not to their type identity. Immutable
-        inferred bindings can retain their initializer's known bounds. Unknown
-        bounds still require the runtime check, never a guessed zero origin.
-        """
-        if source.type.name == "Array":
-            return (0, int(source.type.args[1].name))
-        plan = self.access_plans.get(id(source.node))
-        if plan is not None and plan.kind == "slice":
-            return plan.domain
-        if source.place:
-            binding = self.by_uid(source.place[0])
-            if binding is not None and not binding.mutable and binding.node["kind"] == "Binding":
-                value = binding.node.get("value")
-                if value is not None:
-                    value = ungroup(value)
-                    plan = self.access_plans.get(id(value))
-                    if plan is not None and plan.kind == "slice":
-                        return plan.domain
-                    if value["kind"] == "Name":
-                        name = "::".join(value["path"]["parts"])
-                        original = self.lookup(name, value)
-                        if original.uid != binding.uid:
-                            return self.access_domain(Value(original.type, value, (original.uid, ())))
-        return None
-
     def access_source(self, source, node):
         if source.type.name not in {"Array", VIEW_NAME}:
             self.fail(node, "索引或切片的来源必须是 Array 或原坐标视图", "XE-TYPE-0001")
         if source.type.name == "Array" and source.place is None:
             self.fail(node, "临时数组的定位和视图生存期合同尚未接入；请先保存数组", "XE-CORE-0002")
-        return self.access_domain(source)
+        if source.type.name == "Array":
+            return (0, int(source.type.args[1].name))
+        # Never re-read the initializer's names: a copied View still refers
+        # to the array even if its original descriptor was moved or expired.
+        # Rebindable descriptors keep the runtime check, including loop edges.
+        return source.view_domain
 
     def access_origins(self, source, mutable):
         if source.type.name == "Array" and not source.borrowed and source.place:
@@ -2523,7 +2740,13 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         index = self.convert(self.infer(argument, USIZE), USIZE)
         if index.type == NEVER:
             return Value(NEVER, node)
-        number = literal_index(argument)
+        if source.type.name == "Array" and not temporary:
+            # Array indexing kept a box address. View indexing instead
+            # captured its descriptor value before evaluating the index.
+            self.recheck_direct_owner(node["target"], source)
+            if source.borrowed:
+                self.check_live_targets(source, source.origins, access=True)
+        number = validate_static_integer(self, argument, USIZE)
         if number is not None and domain is not None and not domain[0] <= number < domain[1]:
             self.fail(argument, f"元素坐标 {number} 不在当前范围 {domain[0]}..{domain[1]} 内", "XE-INDEX-0001")
         self.access_plans[id(node)] = AccessPlan("index", source.type, domain, writable, temporary)
@@ -2570,7 +2793,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             upper_value = self.convert(self.infer(upper_node, USIZE), USIZE)
             if upper_value.type == NEVER:
                 return Value(NEVER, node)
-            lower, upper = literal_index(lower_node), literal_index(upper_node)
+            if construct:
+                self.recheck_direct_owner(restriction["target"], source)
+            lower = validate_static_integer(self, lower_node, USIZE)
+            upper = validate_static_integer(self, upper_node, USIZE)
             if upper is not None and range_["operator"] == "..=":
                 if lower is not None and lower > upper:
                     self.fail(range_, "闭区间的起点不能大于终点", "XE-INDEX-0001")
@@ -2590,7 +2816,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         type_ = (view_type(ptr(source.type.args[0], mutable)) if construct else source.type)
         if has_unsafe(source.type):
             type_ = mark_unsafe(type_)
-        return Value(type_, node, origins=self.access_origins(source, mutable))
+        return Value(type_, node, origins=self.access_origins(source, mutable), view_domain=result_domain)
 
     def apply_signature(self, signature, nodes, node, substitutions=None, prefix_values=()):
         """先按具体实参推导，再登记实例；具体函数体由检查队列独立复查。"""
@@ -2631,6 +2857,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         # later arguments can supply generic types even though no call occurs.
         if any(value.type == NEVER for value in values):
             return Value(NEVER, node)
+        self.check_call_targets(values)
         result = self.call_result_type(concrete, values)
         value = Value(result, node, origins=self.call_origins(concrete, values)
                       if self.carries_borrow(result) else ())
@@ -2645,7 +2872,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
 
     def callable_signature(self, function, node):
         signature = function.type.args[0] if function.type.name == "ptr" else function.type
-        if signature.name not in {"fn", "closure"}:
+        if signature.name not in {"fn", "closure", CODE_SIGNATURE}:
             self.fail(node, f"{function.type} 不是可调用函数", "XE-CALL-0001")
         if signature.name == "closure":
             self.closure_receiver_mode(function, signature, node)
@@ -2683,7 +2910,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         # Do not consume/invalidate the callable as though it had been invoked.
         if any(value.type == NEVER for value in values):
             return Value(NEVER, node)
-        if mode == "owning" or info is None and not pointer_call:
+        if mode == "owning" or info is None and not pointer_call and signature.name != CODE_SIGNATURE:
             self.consume(function)
         if info:
             self.invalidate_closure_call(function, info, node)
@@ -2794,6 +3021,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             finally:
                 self.temporary_loans = saved
                 del self.pending_arguments[pending_start:]
+            self.check_call_targets(values)
             if template.literal is None:
                 self.fail(nodes[0], "当前阶段要求格式字符串为字面量", "XE-SEM-0001")
             try:
@@ -2875,6 +3103,7 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             # just as explicit # does. Skipping this boundary would silently
             # use the pointer slot/containing struct as its pointee source.
             receiver = self.convert(receiver, receiver.type)
+            self.check_pointer_access(receiver)
             receiver.borrowed = False  # apply_signature must not read it twice.
         base = receiver.type.args[0] if receiver.type.name == "ptr" else receiver.type
         name = callee["field"]
@@ -2954,8 +3183,6 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                     for metadata in ("_file", "_module"):
                         if metadata in receiver.node:
                             read_node[metadata] = receiver.node[metadata]
-                    if has_unsafe(receiver.type):
-                        self.warn_pointer(receiver, "正在解引用带 unsafe 风险注记的指针", "XE-PTR-0003")
                     copied_type = mark_unsafe(base) if has_unsafe(receiver.type) and self.carries_borrow(base) else base
                     root = receiver.origins[0][0] if receiver.origins else None
                     receiver = self.convert(Value(copied_type, read_node,
@@ -3191,7 +3418,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         self.consume(result)
         self.scope_escape(result, handler, set(b.uid for b in self.scopes[-1].values()))
         self.scopes.pop()
-        return Value(result.type, handler, origins=result.origins,
+        # An untyped integer can acquire its width from a sibling arm. Keep
+        # the expression tree until then, including intermediate operations.
+        result_node = result.node if core and result.type == INT_LITERAL else handler
+        return Value(result.type, result_node, origins=result.origins,
                      literal=result.literal, literal_sources=result.literal_sources)
 
     def selector_cases(self, selector, base, variants):
@@ -3370,7 +3600,10 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             # function. Inference must preserve the actual normal result here:
             # expected types would weaken e.g. mut pointers inside Block tails
             # before the exact branch join could detect the mismatch.
-            result = self.handle(arm["handler"], payloads, lift=False)
+            # Only an integer context supplies a width for literal arithmetic.
+            # In particular it must not weaken pointer permissions at the join.
+            width = expected if expected is not None and expected.name in NUMERIC else None
+            result = self.handle(arm["handler"], payloads, expected=width, lift=False)
             results.append(result)
             if result.type != NEVER:
                 states.append(deepcopy(self.bindings()))
@@ -3415,7 +3648,46 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
                       "在包围循环上声明 [label = 名字]；不能跨函数或闭包跳转")
         self.fail(node, f"{node['kind'].lower()} 只能用于循环", "XE-FLOW-0001")
 
-    def loop(self, node):
+    def loop(self, node) -> Value:
+        # 只重算静态来源，不执行循环。外层盒子的候选目标只增不减，
+        # 且只能来自进入循环时已存在的有限个盒子。
+        while True:
+            result = self.loop_pass(node)
+            if result is not None:
+                return result
+
+    def widen_loop_origins(self, edges):
+        """将正常回边和 continue 的来源并入循环头，直到不再增加。"""
+        changed = False
+        boxes = self.bindings()
+        allowed = boxes.keys() | self.parameter_roots
+        for uid, box in boxes.items():
+            if not self.carries_borrow(box.type):
+                continue
+            origins = set(box.origins)
+            for edge in edges:
+                if uid not in edge:
+                    continue
+                incoming = edge[uid]
+                for root, mutable in incoming.origins:
+                    if root in allowed:
+                        origins.add((root, mutable))
+                    else:
+                        # 循环体内每次新建的盒子不能进入下一轮的来源集合。
+                        # 直接短存长的情形在保存时已由 XE-PTR-0004 拒绝。
+                        self.warn_pointer(Value(box.type, box.node),
+                                          "循环回边携带无法确认在下一轮仍有效的地址", "XE-PTR-0001")
+                merged = merge_unsafe(box.type, incoming.type)
+                # unsafe 是注记，不参与 Type 的名义相等比较。
+                if has_unsafe(merged) and not has_unsafe(box.type):
+                    box.type = merged
+                    changed = True
+            if origins != set(box.origins):
+                box.origins = tuple(sorted(origins))
+                changed = True
+        return changed
+
+    def loop_pass(self, node) -> Value | None:
         source, element, iterator = None, None, False
         signature: Signature | None = None
         if node["kind"] != "While":
@@ -3468,10 +3740,20 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
         self.loop_targets.append(target)
         self.scopes.append({})
         condition, condition_jumps = None, set()
+        core_while = current_profile() == "core" and node["kind"] == "While"
+        body_reachable = True
         if node["kind"] == "While":
             condition = self.convert(self.infer(node["condition"], BOOL), BOOL)
             condition_jumps = target.condition_transfers or set()
             target.condition_transfers = None
+            body_reachable = condition.type != NEVER
+            if core_while and body_reachable:
+                # Test effects precede either outcome. Only a literal true
+                # rules out the zero-iteration path in this small analysis.
+                literal = ungroup(node["condition"]).get("literal_kind")
+                if literal != "true":
+                    target.exits.append(deepcopy(self.bindings()))
+                body_reachable = literal != "false"
         else:
             assert source is not None and element is not None  # for 的源与元素已在上方解析。
             annotation = self.type_of(node["type"]) if node["type"] else self.default(element)
@@ -3497,15 +3779,33 @@ class Checker(TypeResolver, TraitChecker, SyncChecker, GlobalChecker):
             if element.name == "ptr":
                 origins = tuple((uid, element.mutable) for uid, _ in origins)
             self.declare(node["name"], annotation, node, origins=origins)
-        with self.control_path(condition is None or condition.type != NEVER):
-            self.block(node["body"])
+        with self.control_path(body_reachable):
+            body = self.block(node["body"])
         self.scope_escape(Value(UNIT, node), node, {b.uid for b in self.scopes[-1].values()})
         self.scopes.pop()
-        after = deepcopy(self.bindings())
+        after = self.bindings()
         self.scopes = before
-        self.merge({}, [deepcopy(self.bindings()), after])
         self.loop_depths.pop()
         self.loop_targets.pop()
+        # A body ending in Never might still continue. Do not infer a loop
+        # invariant, even if a later write appears to rebuild the moved box.
+        normal_edge = body_reachable and body.type != NEVER
+        backedge = bool(target.continues) or normal_edge
+        if core_while and not backedge:
+            self.merge({}, target.exits)
+        else:
+            if target.outer_move is not None:
+                self.fail(target.outer_move, "循环可能再次移动同一个外层变量", "XE-MOVE-0003",
+                          "请将转移放在循环外，或让所有路径在再次进入循环前退出")
+            if core_while:
+                edges = target.continues + ([after] if normal_edge else [])
+                if self.widen_loop_origins(edges):
+                    return None
+                # 只有条件为假或 break 会离开循环。continue 的目标是循环头，
+                # return 的目标是调用者，两者都不能直接污染循环后的状态。
+                self.merge({}, target.exits)
+            else:
+                self.merge({}, [deepcopy(self.bindings()), after])
         # A local break can finish the loop; local continue goes back to its
         # condition. Neither is a return from this enclosing function. Keep the
         # baseline Unit loop rule unless the condition leaves it altogether.

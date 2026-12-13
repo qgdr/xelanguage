@@ -469,10 +469,12 @@ class CleanConsumerTests(LegacyTestCase):
             self.assertIn("doctor", smoke["checks"])
             self.assertIn("script-entry-help", smoke["checks"])
             self.assertEqual(smoke["language_profile"], "core")
-            for example in ("main", "structs", "resource-arrays", "generics", "access"):
+            for example in ("main", "structs", "resource-arrays", "generics", "access", "composition",
+                            "execution-order"):
                 for stage in ("check", "ast", "emit-c", "build", "execute"):
                     self.assertIn(f"{stage}-core-{example}", smoke["checks"])
             for name in ("run-core-resource-arrays-sanitized", "reject-semantic-error",
+                         "warn-lifetime", "reject-strict-lifetime",
                          "reject-syntax-error", "reject-unconfirmed-float",
                          "reject-unconfirmed-conversion", "reject-resource-element-move"):
                 self.assertIn(name, smoke["checks"])

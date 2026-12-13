@@ -275,6 +275,27 @@ class CoreAccessSemanticTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.rejected(f"fn main()->Unit{{{body}}}", "XE-TYPE-0001")
 
+    def test_descriptor_carries_the_same_domain_after_copy_move_and_scope_exit(self):
+        for init in (
+            "let v:View[i32@]=a⟨1..3⟩[@]; let w:View[i32@] << v;",
+            "let v:View[i32@]=a⟨1..3⟩[@]; let w:View[i32@]=v; let u:View[i32@] << v;",
+            "let w:View[i32@]={let v:View[i32@]=a⟨1..3⟩[@]; v};",
+            "let w:View[i32@]; w=a⟨1..3⟩[@];",
+        ):
+            with self.subTest(init=init):
+                program = "fn main()->Unit {let a:Array[i32,3]=[1,2,3];" + init
+                self.checked(program + "let x:i32=w⟦1⟧#;}")
+                self.rejected(program + "let x:i32=w⟦0⟧#;}", "XE-INDEX-0001")
+
+    def test_known_coordinate_math_checks_each_step_and_inclusive_bounds(self):
+        prefix = "fn main()->Unit {let a:Array[i32,3]=[1,2,3];"
+        self.checked(prefix + "let n:i32=a⟨1..=1+1⟩[@]⟦4/2⟧#;}")
+        for access in ("a⟦1+2⟧", "a⟨0..=6/2⟩[@]", "a⟨2..3⟩[@]⟦2%2⟧", "a⟨1+2..1*2⟩[@]"):
+            with self.subTest(access=access):
+                self.rejected(prefix + access + ";}", "XE-INDEX-0001")
+        self.rejected(prefix + "a⟦(0-1)+1⟧;}", "XE-NUM-0001")
+        self.rejected(prefix + "a⟨0..2/(2-2)⟩[@];}", "XE-NUM-0002")
+
     def test_mutable_view_descriptor_does_not_keep_initializer_domain_as_a_fact(self):
         checker, tree = self.checked('''fn main()->Unit {
             let array:Array[i32,6]=[0,1,2,3,4,5];

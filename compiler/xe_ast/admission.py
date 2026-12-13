@@ -5,25 +5,27 @@ that would ask the historical checker to invent an unspecified default.  The
 ordinary checker still owns type equality, permissions, initialization and
 integer bounds.  No AST field is rewritten or annotated here.
 
-The small contextual-type descriptors below only answer whether an integer has
-an explicit machine-type source.  They do not implement subtyping, conversions,
-Copy/Drop, function-value inference, general generics or a new type algebra.
+The contextual-type descriptors record explicit sources for literals, including
+admitted call signatures. The semantic checker still owns concrete closure
+identity, initialization, permissions, Copy/Drop and runtime type equality.
 """
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
+from .composition import CALL_SCALARS
 from .core_branches import CORE_BRANCH_FIELDS, plan_core_branch
 from .declaration_domains import resolve_declaration_domain
 from .language_policy import current_profile
 from .lexer import KEYWORDS
 from .source import Diagnostic, Source
 from .type_domains import Domain
-from .typesys import PRIMITIVES, STANDARD, Type
+from .typesys import CODE_SIGNATURE, PRIMITIVES, STANDARD, Type
 
 Node = dict[str, Any]
 INTEGERS = frozenset({f"{prefix}{bits}" for prefix in ("i", "u") for bits in (8, 16, 32, 64)} |
                      {"isize", "usize"})
 SCALARS = INTEGERS | {"bool", "str", "Unit"}
+COMPOSITION_VALUE = "<composition-value>"
 BUILTINS = frozenset({"println", "panic"})
 # Core-only source names. Keep this separate from typesys.STANDARD so the
 # legacy profile may still declare an unrelated user type named View.
@@ -50,6 +52,8 @@ FIELDS = {
     "SetMember": {"value", "type"},
     "UnionType": {"operator", "left", "right"},
     "PointerType": {"target", "modifiers"},
+    "CodeSignature": {"parameters", "result"},
+    "CompositionSignature": {"parameters", "result"},
     "ViewTypeModifier": {"target", "modifiers"},
     "Modifier": {"name"},
     "Path": {"parts"},
@@ -66,6 +70,7 @@ FIELDS = {
     "Borrow": {"operand", "modifiers"},
     "Dereference": {"operand"},
     "Call": {"callee", "arguments"},
+    "Composition": {"operator", "left", "right"},
     "FieldAccess": {"object", "field"},
     "BracketApply": {"object", "arguments"},
     "Array": {"elements"},
@@ -83,6 +88,7 @@ FIELDS = {
     "If": {"condition", "then", "otherwise"},
     "While": {"condition", "body"},
 }
+OPTIONAL_FIELDS = {"Binding": {"bound"}}
 UNIMPLEMENTED = frozenset({"Struct", "Impl", "StructLiteral", "FieldAccess", "AssociatedAccess",
                            "SetType", "UnionType", "Newtype", "NewType"})
 
@@ -93,6 +99,8 @@ class _Type:
     target: "_Type | None" = None
     mutable: bool = False
     length: int | None = None
+    result: "_Type | None" = None
+    parameters: tuple["_Type", ...] = ()
 
     @property
     def integer(self) -> bool:
@@ -122,6 +130,9 @@ class _Admission:
         self.alias_declarations: dict[str, Node] = {}
         self.alias_stack: list[str] = []
         self.functions: dict[str, tuple[tuple[_Type, ...], _Type]] = {}
+        # A pipe needs this static context before it reads/evaluates its target.
+        # Source coordinates keep the same context in monomorphized AST copies.
+        self.pipe_input_types: dict[tuple[int, int], str] = {}
         # Explicit function parameters are opaque types, never UNKNOWN and
         # never an implicit Copy assumption. The ordinary checker separately
         # checks every template, including declarations with no call sites.
@@ -155,7 +166,7 @@ class _Admission:
             self.fail(node, f"该位置需要 {expected}，不能默认采用 {kind}")
         if kind not in FIELDS:
             self.fail(node, f"{kind} 不属于当前核心", implemented=kind in UNIMPLEMENTED)
-        extra = set(node) - FIELDS[kind] - {"kind", "span", "_file", "_module"}
+        extra = set(node) - FIELDS[kind] - OPTIONAL_FIELDS.get(kind, set()) - {"kind", "span", "_file", "_module"}
         if extra:
             self.fail(node, f"{kind} 的附件/字段 {', '.join(sorted(extra))} 未审核")
         # Loader-owned metadata is permitted, never used as an exemption.
@@ -200,7 +211,17 @@ class _Admission:
         if kind == "ViewTypeModifier":
             self.fail(node, "旧 View[T][mut] 已取消；权限写在完整定位结果 P 中，例如 View[i32@[mut]]")
         if kind == "PointerType":
-            return _Type("ptr", self.type(node["target"]), self.modifiers(node["modifiers"]))
+            mutable = self.modifiers(node["modifiers"])
+            target_node = node["target"]
+            if self.shape(target_node) == "CodeSignature":
+                if node["modifiers"]:
+                    self.contract(node, "指向代码入口的 @ 目前只接受无修饰形式", "XE-TYPE-0001")
+                return _Type("ptr", self.callable_annotation(target_node, "CodeSignature"))
+            return _Type("ptr", self.type(target_node), mutable)
+        if kind == "CodeSignature":
+            self.contract(node, "Fn[A -> B] 表示代码入口；存储地址量请使用 Fn[A -> B]@", "XE-TYPE-0001")
+        if kind == "CompositionSignature":
+            self.contract(node, "FnCp[A -> B] 只用于局部复合绑定的 ⊑ 约束", "XE-TYPE-0001")
         if kind != "NamedType":
             self.fail(node, f"{kind} 的类型规则未接入当前核心")
         name = self.path(node["path"])
@@ -227,6 +248,7 @@ class _Admission:
             pointer = self.type(node["arguments"][0])
             if pointer.name != "ptr" or pointer.target is None:
                 self.fail(node, "View[P] 的 P 必须是完整指针类型，例如 i32@；不再填写元素 i32")
+            self.check_data_element(node, pointer)
             if self.owned_type(pointer.target):
                 self.fail(node, "View[P] 本轮只接已有 Copy 元素；资源元素视图尚未接入",
                           implemented=True)
@@ -236,6 +258,7 @@ class _Admission:
             if len(arguments) != 2:
                 self.fail(node, "Array 只接入 Array[T, N]，N 为非负整数字面量")
             element = self.type(arguments[0])
+            self.check_data_element(arguments[0], element)
             if element.name.startswith("$"):
                 self.fail(node, "抽象元素的Array布局/能力尚未接入；具体资源数组只做整体构造与传递", implemented=True)
             length = arguments[1]
@@ -260,6 +283,24 @@ class _Admission:
         if name == "String":
             return STRING
         self.fail(node, f"类型 {name} 的规则或此处用法未确认；不补默认类型或转换")
+
+    def check_data_element(self, node: Node, type_: _Type) -> None:
+        """Keep code addresses in standalone data boxes during this increment."""
+        while type_.name == "ptr" and type_.target is not None:
+            type_ = type_.target
+        if type_.name == CODE_SIGNATURE:
+            self.fail(node, "函数地址暂只接独立存储；字段、数组及视图的函数地址表示待审核", implemented=True)
+
+    def callable_annotation(self, node: Node, kind: str) -> _Type:
+        self.shape(node, kind)
+        if not isinstance(node["parameters"], list) or not node["parameters"]:
+            self.contract(node, "函数地址和复合签名至少需要一个参数类型", "XE-TYPE-0001")
+        parameters = tuple(self.type(parameter) for parameter in node["parameters"])
+        result = self.type(node["result"])
+        if any(type_.name not in CALL_SCALARS for type_ in (*parameters, result)):
+            self.contract(node, "函数地址和复合签名的参数和结果须为机器整数、bool 或 Unit", "XE-TYPE-0001")
+        return _Type(CODE_SIGNATURE if kind == "CodeSignature" else COMPOSITION_VALUE,
+                     result=result, parameters=parameters)
 
     def resolve_alias(self, name: str) -> _Type | Domain:
         if name in self.aliases:
@@ -312,6 +353,9 @@ class _Admission:
             if value.name == "ptr":
                 assert value.target is not None
                 return Type("ptr", (runtime_type(value.target),), mutable=value.mutable)
+            if value.name == CODE_SIGNATURE:
+                assert value.result is not None
+                return Type(CODE_SIGNATURE, tuple(runtime_type(t) for t in (*value.parameters, value.result)))
             return Type(value.name)
 
         def lookup(name: str) -> Type | Domain | None:
@@ -343,7 +387,7 @@ class _Admission:
             return substitutions[type_.name]
         return _Type(type_.name,
                      _Admission.substitute_type(type_.target, substitutions) if type_.target else None,
-                     type_.mutable, type_.length)
+                     type_.mutable, type_.length, type_.result, type_.parameters)
 
     def explicit_type_argument(self, node: Node) -> _Type:
         """Read bracket-expression syntax strictly as a type argument.
@@ -356,6 +400,10 @@ class _Admission:
         kind = self.shape(node)
         if kind == "Group":
             return self.explicit_type_argument(node["expression"])
+        if kind in {"PointerType", "CodeSignature", "CompositionSignature"}:
+            # Unaliased Fn[...]@ arguments use the same signature and
+            # permission checks as their equivalent type aliases.
+            return self.type(node)
         if kind == "Name":
             return self.type({"kind": "NamedType", "path": node["path"],
                               "arguments": [], "span": node.get("span", {})})
@@ -374,6 +422,7 @@ class _Admission:
             if not isinstance(arguments, list) or len(arguments) != 2:
                 self.fail(node, "Array 类型实参需要元素类型和明确长度")
             element = self.explicit_type_argument(arguments[0])
+            self.check_data_element(arguments[0], element)
             if element.name.startswith("$"):
                 self.fail(node, "抽象元素Array尚未接入；具体完整Array可作为一个类型实参", implemented=True)
             length = arguments[1]
@@ -455,6 +504,101 @@ class _Admission:
     def lookup(self, name: str) -> _Type | None:
         return next((scope[name] for scope in reversed(self.scopes) if name in scope), None)
 
+    def ungroup(self, node: Node) -> Node:
+        while self.shape(node) == "Group":
+            node = node["expression"]
+        return node
+
+    def code_entry(self, node: Node) -> _Type | None:
+        """A declared function names a code place in an address or stage context."""
+        if self.shape(node) != "Name":
+            return None
+        self.shape(node["path"], "Path")
+        parts = node["path"]["parts"]
+        if not isinstance(parts, list) or len(parts) != 1:
+            return None
+        name = self.path(node["path"])
+        if name not in self.functions or self.lookup(name) is not None:
+            return None
+        parameters, result = self.functions[name]
+        if (name in self.function_generics or not parameters
+                or any(type_.name not in CALL_SCALARS for type_ in (*parameters, result))):
+            self.contract(node, "复合阶段或可取址函数须为具名非泛型函数，至少有一个参数，签名使用机器整数、bool 或 Unit",
+                          "XE-COMPOSE-0001")
+        return _Type(CODE_SIGNATURE, result=result, parameters=parameters)
+
+    @staticmethod
+    def entry_address(type_: _Type | None) -> _Type | None:
+        if type_ is not None and type_.name == "ptr" and type_.target is not None and type_.target.name == CODE_SIGNATURE:
+            return type_.target
+        return None
+
+    def composition(self, node: Node) -> _Type:
+        self.shape(node, "Composition")
+        operator = node["operator"]
+        if operator not in ("∘>", "<∘"):
+            self.fail(node, "复合运算只接受 ∘> 或 <∘")
+
+        def stage(operand: Node) -> _Type:
+            if self.shape(operand) == "Composition" and operand["operator"] != operator:
+                self.contract(operand, "复合方向混用需要用括号显式分组", "XE-COMPOSE-0001")
+            operand = self.ungroup(operand)
+            if operand["kind"] == "Composition":
+                return self.composition(operand)
+            signature = self.code_entry(operand) or self.local_composition(operand)
+            if signature is not None:
+                return signature
+            signature = self.entry_address(self.expression(operand))
+            if signature is None:
+                self.contract(operand, "复合阶段需要具名函数、一级函数地址或可复制的复合闭包", "XE-COMPOSE-0001")
+            return signature
+
+        left, right = stage(node["left"]), stage(node["right"])
+        first, second = (left, right) if operator == "∘>" else (right, left)
+        if len(second.parameters) != 1:
+            self.contract(node, f"上一阶段只交付一个结果，下一阶段却需要 {len(second.parameters)} 个参数",
+                          "XE-COMPOSE-0001")
+        assert first.result is not None
+        if first.result != second.parameters[0]:
+            self.contract(node, f"上一阶段返回 {first.result.name}，下一阶段需要 {second.parameters[0].name}",
+                          "XE-COMPOSE-0001")
+        return _Type(COMPOSITION_VALUE, result=second.result, parameters=first.parameters)
+
+    def local_composition(self, node: Node) -> _Type | None:
+        if self.shape(node) != "Name":
+            return None
+        self.shape(node["path"], "Path")
+        parts = node["path"]["parts"]
+        if not isinstance(parts, list) or len(parts) != 1:
+            return None
+        local = self.lookup(self.path(node["path"]))
+        return local if local is not None and local.name == COMPOSITION_VALUE else None
+
+    def dynamic_callable(self, node: Node) -> _Type | None:
+        callee = self.ungroup(node)
+        if callee["kind"] == "Composition":
+            return self.composition(callee)
+        local = self.local_composition(callee)
+        if local is not None:
+            return local
+        type_ = self.place(callee) if callee["kind"] == "Dereference" else self.expression(callee)
+        if type_.name == CODE_SIGNATURE:
+            return type_
+        if type_.name in {"Array", "view"}:
+            self.fail(node, "旧 Call 定位已取消；Array 用 a⟦i⟧，View 用 w⟦i⟧")
+        if type_.name == "ptr" and self.entry_address(type_.target) is not None:
+            self.contract(node, "函数指针的盒子地址不能直接调用；先用 # 定位该盒子", "XE-CALL-0001")
+        return self.entry_address(type_)
+
+    def callable_hint(self, node: Node) -> _Type | None:
+        plain = self.ungroup(node)
+        if plain["kind"] == "Composition":
+            return self.composition(plain)
+        type_ = self.hint(plain)
+        if type_ is not None and type_.name in {CODE_SIGNATURE, COMPOSITION_VALUE}:
+            return type_
+        return self.entry_address(type_)
+
     def hint(self, node: Any) -> _Type | None:
         """Only inspect type sources that do not require evaluating or guessing."""
         if not isinstance(node, dict):
@@ -498,7 +642,7 @@ class _Admission:
             if source is not None and source.name in {"Array", "view"}:
                 return source.target
         if kind == "Call":
-            callee = node.get("callee", {})
+            callee = self.ungroup(node["callee"])
             if callee.get("kind") == "FieldAccess":
                 source = self.hint(callee.get("object"))
                 if source:
@@ -516,16 +660,24 @@ class _Admission:
             parts = callee.get("path", {}).get("parts", []) if callee.get("kind") == "Name" else []
             if len(parts) == 1 and parts[0] in self.functions:
                 return self.functions[parts[0]][1]
+            signature = self.callable_hint(callee)
+            if signature is not None:
+                return signature.result
         if kind == "Pipeline":
             handler = node.get("handler", {})
-            target = handler.get("target", {}) if handler.get("kind") == "FunctionTarget" else {}
+            if handler.get("kind") != "FunctionTarget":
+                return None
+            target = self.ungroup(handler["target"])
             parts = target.get("path", {}).get("parts", []) if target.get("kind") == "Name" else []
             if len(parts) == 1 and parts[0] in self.functions:
                 return self.functions[parts[0]][1]
+            signature = self.callable_hint(target)
+            if signature is not None:
+                return signature.result
         return None
 
     def pipeline(self, node: Node, expected: _Type | None) -> _Type:
-        """Admit only ordinary calls/one local binding, not callable values.
+        """Admit ordinary functions, reviewed callable values and local bindings.
 
         A handler parameter can provide an integer's context just as a normal
         function parameter does. The *result* context cannot choose an unrelated
@@ -536,15 +688,30 @@ class _Admission:
         handler = node["handler"]
         kind = self.shape(handler)
         if kind == "FunctionTarget":
-            target = handler["target"]
-            self.shape(target, "Name")
-            name = self.path(target["path"])
-            if self.lookup(name) is not None or name not in self.functions:
-                self.fail(target, "管道先接入普通具名函数；函数值、内建输出目标和其他可调用对象未接入")
-            if name in self.function_generics:
-                self.fail(target, "泛型管道目标尚未接入；本轮只接显式类型实参的普通调用", implemented=True)
-            parameters, result = self.functions[name]
-            value = self.expression(node["input"], parameters[0] if parameters else None)
+            target = self.ungroup(handler["target"])
+            if target["kind"] == "BracketApply":
+                base = self.ungroup(target["object"])
+                if base["kind"] == "Name":
+                    self.shape(base["path"], "Path")
+                    parts = base["path"]["parts"]
+                    if isinstance(parts, list) and len(parts) == 1 and self.path(base["path"]) in self.function_generics:
+                        self.fail(target, "泛型管道目标尚未接入；请直接调用，例如 id[i32](value)", implemented=True)
+            name = self.path(target["path"]) if self.shape(target) == "Name" else None
+            if name in self.functions and self.lookup(name) is None:
+                if name in self.function_generics:
+                    self.fail(target, "泛型管道目标尚未接入；本轮只接显式类型实参的普通调用", implemented=True)
+                parameters, result = self.functions[name]
+                parameter = parameters[0] if parameters else None
+            else:
+                signature = self.dynamic_callable(target)
+                if signature is None:
+                    self.fail(target, "管道目标需要普通具名函数、一级函数地址或复合闭包")
+                if len(signature.parameters) != 1:
+                    self.contract(target, "普通管道提供一个实参，请直接调用多参数目标", "XE-CALL-0001")
+                parameter, result = signature.parameters[0], signature.result
+                assert result is not None
+                self.pipe_input_types[self.offset(handler), self.offset(handler, end=True)] = parameter.name
+            value = self.expression(node["input"], parameter)
             if value.name == "view":
                 self.fail(node, "View[T] 通过管道传入的递归上下文尚未接入", implemented=True)
             return self.call_result(node, result, expected)
@@ -588,7 +755,7 @@ class _Admission:
         """
         kind = self.shape(handler)
         if kind == "FunctionTarget":
-            target = handler["target"]
+            target = self.ungroup(handler["target"])
             self.shape(target, "Name")
             name = self.path(target["path"])
             if self.lookup(name) is not None or name not in self.functions:
@@ -685,6 +852,8 @@ class _Admission:
             type_ = self.lookup(name)
             if type_ is None:
                 self.fail(node, f"位置 {name} 没有已确认的局部类型")
+            if type_.name == COMPOSITION_VALUE:
+                self.contract(node, "此处的复合闭包需用于调用、复合或带 ⊑ 的绑定", "XE-COMPOSE-0001")
             return type_
         if kind == "Dereference":
             pointer = self.expression(node["operand"])
@@ -753,13 +922,22 @@ class _Admission:
         if kind == "FieldAccess":
             return self.nominals.field(node, self.expression(node["object"]))
         if kind == "Borrow":
-            target = self.place(node["operand"])
+            operand = self.ungroup(node["operand"])
+            target = self.code_entry(operand) or self.place(operand)
+            mutable = self.modifiers(node["modifiers"])
+            if target.name == CODE_SIGNATURE and node["modifiers"]:
+                self.contract(node, "代码入口取址目前只接受无修饰的 @", "XE-TYPE-0001")
             if target.name == "view":
                 self.fail(node, "视图描述符取址与 View[T]@ 的组合尚未接入；元素地址使用 view(i)",
                           implemented=True)
-            return _Type("ptr", target, self.modifiers(node["modifiers"]))
+            return _Type("ptr", target, mutable)
         if kind == "Dereference":
-            return self.place(node)
+            target = self.place(node)
+            if target.name == CODE_SIGNATURE:
+                self.contract(node, "代码入口只能调用或取址，不能读取为数据量", "XE-TYPE-0001")
+            return target
+        if kind == "Composition":
+            self.contract(node, "复合表达式只能直接调用、用作普通管道目标或绑定到 ⊑ 声明", "XE-COMPOSE-0001")
         if kind == "Block":
             return self.block(node, expected)
         if kind == "Array":
@@ -818,8 +996,7 @@ class _Admission:
                 self.fail(node, "比较仅接入已有明确类型的机器整数")
             return BOOL
         if kind == "Call":
-            callee = node["callee"]
-            self.shape(callee)
+            callee = self.ungroup(node["callee"])
             if callee["kind"] == "FieldAccess":
                 # One already specified library contract, not general method
                 # lookup, a Clone trait, or arbitrary FieldAccess admission.
@@ -860,12 +1037,19 @@ class _Admission:
                 self.expression(node["arguments"][0], STR)
                 return STRING
             if callee["kind"] != "Name" or self.lookup(self.path(callee["path"])) is not None:
-                source = self.expression(callee)
-                if source.name in {"Array", "view"}:
-                    self.fail(node, "旧 Call 定位已取消；Array 用 a⟦i⟧，View 用 w⟦i⟧")
-                self.fail(node, "一般可调用对象尚未接入当前核心")
-            self.shape(node["callee"], "Name")
-            name = self.path(node["callee"]["path"])
+                signature = self.dynamic_callable(callee)
+                if signature is None:
+                    self.fail(node, "此调用需要一级函数地址、显式代码入口或复合闭包")
+                arguments = node["arguments"]
+                if not isinstance(arguments, list) or len(arguments) != len(signature.parameters):
+                    self.contract(node, f"调用的实参数量必须与签名一致，需要 {len(signature.parameters)} 个",
+                                  "XE-CALL-0001")
+                for argument, parameter in zip(arguments, signature.parameters):
+                    self.expression(argument, parameter)
+                assert signature.result is not None
+                return self.call_result(node, signature.result, expected)
+            self.shape(callee, "Name")
+            name = self.path(callee["path"])
             if self.lookup(name) is not None:
                 self.fail(node, "函数值/可调用对象尚未审核")
             if not isinstance(node["arguments"], list):
@@ -914,6 +1098,13 @@ class _Admission:
             if node["otherwise"] is None:
                 return UNIT
             otherwise = self.expression(node["otherwise"], expected or then)
+            # A constructor may compute a stage using the sole normally
+            # completing arm. An explicit return in the then-block supplies
+            # no data value. The Checker still verifies the full completion
+            # and ownership analysis, including paths inside that block.
+            if self.entry_address(otherwise) is not None and any(
+                    statement["kind"] == "Return" for statement in node["then"]["statements"]):
+                return otherwise
             return otherwise if then == NEVER else then
         if kind == "While":
             # The target exists only in the body: a condition block cannot
@@ -970,6 +1161,9 @@ class _Admission:
                 self.fail(node, "遮蔽/重名规则尚未审核，不能默认覆盖已有名字")
             if type(node["mutable"]) is not bool:
                 self.fail(node, "绑定写权限必须由 let / let[mut] 明确给出")
+            if "bound" in node:
+                self.bounded_binding(node, name)
+                return
             if node["type"] is None:
                 self.contract(node, "每个局部 let / let[mut] 都必须显式标注 : 类型；视图也不例外",
                               "XE-CORE-0001")
@@ -989,6 +1183,8 @@ class _Admission:
             target_node = node["right"] if node["operator"] == ">>" else node["left"]
             value_node = node["left"] if node["operator"] == ">>" else node["right"]
             target = self.place(target_node)
+            if target.name == CODE_SIGNATURE:
+                self.contract(target_node, "代码入口不可写入", "XE-TYPE-0001")
             plain_target = target_node
             while plain_target["kind"] == "Group":
                 plain_target = plain_target["expression"]
@@ -1013,6 +1209,30 @@ class _Admission:
                 self.fail(node, "只接入循环体内无标签、无值的 break / continue")
             return
         self.fail(node, f"{kind} 在语句位置尚未接入")
+
+    def bounded_binding(self, node: Node, name: str) -> None:
+        if (node["mutable"] or node["type"] is not None
+                or node["operator"] not in ("=", "<<") or node["value"] is None):
+            self.contract(node, "复合闭包绑定需要 let name ⊑ FnCp[...] 和带 = 或 << 的初值", "XE-COMPOSE-0001")
+        bound = self.callable_annotation(node["bound"], "CompositionSignature")
+        value = self.ungroup(node["value"])
+        actual = self.composition(value) if value["kind"] == "Composition" else self.local_composition(value)
+        if actual is None:
+            self.contract(value, "此约束要求直接构造或已绑定的复合闭包", "XE-COMPOSE-0001")
+        if len(actual.parameters) != len(bound.parameters):
+            self.contract(node["bound"], f"FnCp 标注了 {len(bound.parameters)} 个参数，"
+                          f"复合闭包实际接收 {len(actual.parameters)} 个", "XE-COMPOSE-0001")
+        for index, (given, expected) in enumerate(zip(actual.parameters, bound.parameters)):
+            if given != expected:
+                self.contract(node["bound"]["parameters"][index],
+                              f"FnCp 第 {index + 1} 个参数标注为 {expected.name}，复合闭包实际接收 {given.name}",
+                              "XE-COMPOSE-0001")
+        assert actual.result is not None and bound.result is not None
+        if actual.result != bound.result:
+            self.contract(node["bound"]["result"],
+                          f"FnCp 结果标注为 {bound.result.name}，复合闭包实际返回 {actual.result.name}",
+                          "XE-COMPOSE-0001")
+        self.scopes[-1][name] = actual
 
     def block(self, node: Node, expected: _Type | None = None) -> _Type:
         self.shape(node, "Block")
@@ -1130,7 +1350,7 @@ class _Admission:
         self.nominals.current_type = None
 
 
-def validate_core_source(source: Source, tree: Node) -> None:
+def validate_core_source(source: Source, tree: Node) -> dict[tuple[int, int], str]:
     """Reject unspecified source behavior; legacy is an explicit caller choice."""
     if current_profile() == "legacy":
         # AST consumers must not bypass the same edition boundary enforced by
@@ -1149,14 +1369,18 @@ def validate_core_source(source: Source, tree: Node) -> None:
             if value.get("kind") in {"SetType", "SetMember", "UnionType", "Access", "AccessModifier",
                                     "Index", "Restriction", "ViewConstruct",
                                     "ViewTypeModifier",
-                                    "WholeBranchArm", "ElseSelector"}:
+                                    "WholeBranchArm", "ElseSelector",
+                                    "CodeSignature", "CompositionSignature", "Composition"} or (
+                    value.get("kind") == "Binding" and "bound" in value):
                 span = value.get("span", {})
                 start = span.get("start", {}).get("offset", 0) if isinstance(span, dict) else 0
                 end = span.get("end", {}).get("offset", start) if isinstance(span, dict) else start
                 start = max(0, min(start, len(source.text))) if type(start) is int else 0
                 end = max(start, min(end, len(source.text))) if type(end) is int else start
-                raise Diagnostic(source, start, end, "新的类型声明或访问 AST 仅在 core 中接入，不能以 legacy AST 绕过边界",
+                raise Diagnostic(source, start, end, "此源码 AST 仅在 core 中接入，不能以 legacy AST 绕过边界",
                                  "XE-CORE-0002", "legacy 只保留旧玩具语言；新类型声明请使用默认 core。")
             pending.extend(value.values())
-        return
-    _Admission(source, tree).validate()
+        return {}
+    admission = _Admission(source, tree)
+    admission.validate()
+    return admission.pipe_input_types

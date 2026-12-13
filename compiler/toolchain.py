@@ -25,11 +25,19 @@ from .project import find_manifest, project_at, select_source
 from .xe_ast.ast import SYNTAX_VERSION
 from .xe_ast.build import BuildError, atomic_text, protect_source
 from .xe_ast.cli import main as legacy_main
-from .xe_ast.language_policy import current_profile, language_profile
+from .xe_ast.language_policy import (
+    current_profile,
+    language_profile,
+    lifetime_policy,
+    strict_lifetimes,
+)
 from .xe_ast.lexer import Lexer
 from .xe_ast.modules import load_program
 from .xe_ast.semantic import Checker
 from .xe_ast.source import Diagnostic
+
+_LIFETIME_COMMANDS = {"check", "lint", "emit-c", "build", "run", "test", "doc"}
+_LIFETIME_HELP = "Core 严格检查指针生命周期，发现风险时拒绝编译"
 
 
 def positive_seconds(value):
@@ -44,12 +52,16 @@ def make_parser():
     parser.add_argument("--version", action="version", version=f"xe {VERSION} ({SYNTAX_VERSION}, stage0)")
     parser.add_argument("--language-profile", choices=("core", "legacy"), default=None,
                         help="默认 core；legacy 显式运行旧玩具语言，不代表新规则已确认")
+    parser.add_argument("--strict-lifetimes", action="store_true", default=None, help=_LIFETIME_HELP)
     commands = parser.add_subparsers(dest="command", required=True)
 
     def common(name, help, *, source=True, many=False, binary=True):
         command = commands.add_parser(name, help=help)
         command.add_argument("--language-profile", choices=("core", "legacy"), default=argparse.SUPPRESS,
                              help="语言准入策略（也可放在子命令前）")
+        if name in _LIFETIME_COMMANDS:
+            command.add_argument("--strict-lifetimes", action="store_true", default=argparse.SUPPRESS,
+                                 help=_LIFETIME_HELP)
         if source:
             command.add_argument("source", type=Path, nargs="*" if many else "?", help=".xe 文件或项目目录")
         command.add_argument("--manifest-path", type=Path, help="xe.toml 或项目目录")
@@ -392,7 +404,12 @@ def main(argv=None):
     if separated and args.command != "run":
         parser.error("-- 后的参数只用于 xe run")
     try:
-        with language_profile(args.language_profile or current_profile()):
+        with language_profile(args.language_profile or current_profile()), lifetime_policy(args.strict_lifetimes):
+            if strict_lifetimes():
+                if current_profile() != "core":
+                    parser.error("--strict-lifetimes 仅用于 core，不能与 legacy 组合")
+                if args.command not in _LIFETIME_COMMANDS or getattr(args, "compiler", False):
+                    parser.error("--strict-lifetimes 只能用于需要语义检查的 Xe 源码命令")
             return dispatch(args, program_arguments)
     except Diagnostic as error:
         report_diagnostics([error], args.message_format)

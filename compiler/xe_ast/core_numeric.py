@@ -6,6 +6,7 @@ unbounded integers and C overflow rules out of Xe's observable semantics.
 """
 from typing import TYPE_CHECKING, Any
 
+from .access import ungroup
 from .static_values import integer_limits
 
 if TYPE_CHECKING:
@@ -37,23 +38,19 @@ def integer_operation(admission: "_Admission", node: dict[str, Any], expected: "
     return context
 
 
-def validate_static_integer(checker: "Checker", node: dict[str, Any], type_: "Type") -> None:
-    """Check every literal arithmetic step, including intermediate overflow.
+def validate_static_integer(checker: "Checker", node: dict[str, Any], type_: "Type") -> int | None:
+    """Check literal arithmetic and return a known result for coordinate checks.
 
     -(128) at i8 is one signed literal. Negating an expression evaluates that
     expression first. / and % both fail at signed MIN/-1, including narrow types.
+    Anything that reads storage or executes user code stays unknown.
     """
     limits = integer_limits(type_)
     if limits is None:
-        return
+        return None
     _, low, high = limits
 
-    def ungroup(expression):
-        while expression["kind"] == "Group":
-            expression = expression["expression"]
-        return expression
-
-    def evaluate(expression):
+    def evaluate(expression) -> int | None:
         expression = ungroup(expression)
         kind = expression["kind"]
         if kind == "Literal" and expression["literal_kind"] == "INTEGER":
@@ -91,5 +88,8 @@ def validate_static_integer(checker: "Checker", node: dict[str, Any], type_: "Ty
             checker.fail(expression, f"整数运算结果超出 {type_} 范围", "XE-NUM-0001")
         return result
 
-    if node["kind"] in {"Unary", "Binary", "Group"}:
-        evaluate(node)
+    # A bare literal is checked by Checker.convert, which also knows the
+    # sign of a pending unary minus. Keep its existing diagnostic for it.
+    if node["kind"] == "Literal":
+        return node["value"] if node["literal_kind"] == "INTEGER" else None
+    return evaluate(node)

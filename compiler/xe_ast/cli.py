@@ -13,7 +13,12 @@ from pathlib import Path
 
 from .ast import document
 from .build import BuildError
-from .language_policy import current_profile, language_profile
+from .language_policy import (
+    current_profile,
+    language_profile,
+    lifetime_policy,
+    strict_lifetimes,
+)
 from .parser import parse_source
 from .source import Diagnostic, Source
 
@@ -35,7 +40,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--link-input", type=Path, action="append", default=[],
                         help="外部 C 源码、对象或库文件；构建/运行时可重复")
     parser.add_argument("--check-safety", "--check-borrows", dest="check_borrows", action="store_true",
-                        help="兼容选项；始终检查类型、写权限和所有权，指针风险只警告")
+                        help="兼容选项；始终检查类型、写权限和所有权")
+    parser.add_argument("--strict-lifetimes", action="store_true", default=None,
+                        help="Core 严格检查指针生命周期，发现风险时拒绝编译")
     # 分界符之前只解析编译器选项，之后只交给目标程序。不能用 shell 字符串
     # 拼接：空参数、参数内的空格、--help 和第二个 -- 都必须原样保留。
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -58,7 +65,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--check 不写 AST，请移除 -o；诊断 JSON 使用 --diagnostic-format json")
     if (args.build or args.run) and args.output == "-":
         parser.error("可执行文件输出不能是 -")
-    with language_profile(args.language_profile or current_profile()):
+    with language_profile(args.language_profile or current_profile()), lifetime_policy(args.strict_lifetimes):
+        if strict_lifetimes():
+            if current_profile() != "core":
+                parser.error("--strict-lifetimes 仅用于 core，不能与 legacy 组合")
+            if not (args.check or args.emit_c or args.build or args.run):
+                parser.error("--strict-lifetimes 必须用于检查或后端动作，AST 阶段不检查生命周期")
         return execute(args, program_arguments)
 
 

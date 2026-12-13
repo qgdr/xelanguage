@@ -2,7 +2,7 @@
 
 先用 AnnotatedChecker 验证语义并记录 AST 的类型，不猜测名称/隐式借用。
 表达式按 Xe 顺序降低成显式临时变量，避免 C 参数/字段求值顺序的不确定性。
-每个拥有存储位置有运行时活跃标记；移动清除标记，退出作用域按逆序清理。
+可能需要析构的位置才记录运行时活跃标记；移动清除标记，退出作用域按逆序清理。
 这样条件移动、提前返回及部分字段移动不需要依赖 Python 的线性分析状态。
 未支持的节点必须报诊断，不能产生空代码或忽略语义。
 """
@@ -13,6 +13,7 @@ from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import NoReturn
 
+from .access import ungroup
 from .backend_containers import ContainerBackend
 from .backend_globals import GlobalBackend, integer_static_literal, literal_string
 from .backend_sync import SyncBackend
@@ -28,6 +29,7 @@ from .stdlib_io import IO_NATIVE_FUNCTIONS, normalize_io_name
 from .stdlib_iter import FROM_FN, callback_type, next_result
 from .typesys import (
     BOOL,
+    CODE_SIGNATURE,
     I32,
     INT_LITERAL,
     NEVER,
@@ -111,6 +113,11 @@ def identifier(name):
     return "xe_" + "".join(c if c.isascii() and c.isalnum() else f"_{ord(c):x}_" for c in name)
 
 
+def payload_field(variant: str, index: int) -> str:
+    """枚举的布局声明、构造和带标签访问共用同一个 C 成员名。"""
+    return identifier(f"{variant}_{index}")
+
+
 class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
     def __init__(self, checker: AnnotatedChecker):
         self.checker = checker
@@ -125,6 +132,8 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         self.function_typedefs, self.function_typedef_names = {}, {}
         self.anonymous_names, self.pending_functions = {}, []
         self.closure_function_names, self.pending_closure_functions = {}, []
+        self.composition_runners: dict[Type, tuple[str, str]] = {}
+        self.drop_requirements: dict[Type, bool] = {}
         self.user_layout_names = {}
         self.io_function_definitions = {}
         self.env_function_definitions = {}
@@ -193,6 +202,10 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 self.definitions[type_] = f"struct {cname} {{ {native} state; }};"
             return self.tuple_names[type_]
         if type_.name == "ptr":
+            if type_.args[0].name == CODE_SIGNATURE:
+                # A code address is the C function pointer itself. A pointer
+                # to the box storing this address takes the ordinary branch.
+                return self.ctype(Type("fn", type_.args[0].args), at)
             if type_.args[0].name in self.checker.types:
                 # A pointer only needs its target's forward declaration. Do not
                 # eagerly expand Node[Node[T]]@ into infinitely many layouts.
@@ -209,6 +222,10 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 self.function_typedefs[type_] = f"typedef {result} (*{name})({', '.join(parameters) or 'void'});"
             return self.function_typedef_names[type_]
         if type_.name == "closure":
+            if type_ in self.checker.compositions and not self.fields(type_):
+                # An all-static chain has no captured addresses. C11 requires
+                # nonempty object layout, so use the existing Unit placeholder.
+                return self.ctype(UNIT, at)
             if type_ not in self.tuple_names:
                 cname = identifier(f"closure_environment_{len(self.tuple_names)}")
                 self.tuple_names[type_] = cname
@@ -370,7 +387,7 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         self.fail(node, f"{type_} 缺少 {name} 枚举变体")
 
     def payload_code(self, code, variant, index):
-        return f"({code}).{identifier(variant + '_' + str(index))}"
+        return f"({code}).{payload_field(variant, index)}"
 
     def define_type(self, type_):
         type_ = Type(type_) if isinstance(type_, str) else type_
@@ -400,16 +417,56 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         members = [f"    {self.ctype(t)} {identifier(f)};" for f, t in fields]
         if node["kind"] == "Enum":
             members = ["    int tag;"]
-            for variant, types in payloads:
-                for index, type_ in enumerate(types):
-                    members.append(f"    {self.ctype(type_)} {identifier(variant+'_'+str(index))};")
+            # Core 同时只有一个活动负载。C11 匿名联合保留原字段名，
+            # 构造、分流和清理仍按 tag 选择同一字段。零负载只需要标签。
+            # legacy 的同一变体可能有多个同时存活的字段，不能让它们重叠。
+            payload_fields = [
+                f"    {self.ctype(t)} {payload_field(variant, index)};"
+                for variant, types in payloads for index, t in enumerate(types)
+            ]
+            if (current_profile() == "core" and len(payload_fields) > 1
+                    and all(len(types) <= 1 for _, types in payloads)):
+                members.append("    union {")
+                members.extend("    " + field for field in payload_fields)
+                members.append("    };")
+            else:
+                members.extend(payload_fields)
         if not members:
             members = ["    unsigned char empty; /* C 不允许空结构体 */"]
         self.definitions[key] = "struct " + cname + " {\n" + "\n".join(members) + "\n};"
         self.defining.remove(key)
 
+    def needs_drop(self, type_: Type) -> bool:
+        """判定退出时是否可能有清理工作，不改变类型的 Copy 或移动权限。
+
+        只沿按值包含关系查找资源。指针复制的是地址，不沿它递归到目标。
+        按值布局已经过有限性检查，缓存可避免重复展开共享的子布局。
+        """
+        if type_ in self.drop_requirements:
+            return self.drop_requirements[type_]
+        if self.checker.copyable(type_):
+            needed = False
+        elif current_profile() != "core" or self.checker.has_drop(type_):
+            # 旧版还有自定义析构、捕获环境等约定，保留原清理策略。
+            needed = True
+        elif type_.name == "Array":
+            element, count = type_.args
+            needed = int(count.name) > 0 and self.needs_drop(element)
+        else:
+            kind = self.checker.types.get(type_.name, {}).get("kind")
+            if kind == "Struct":
+                needed = any(self.needs_drop(field) for _, field in self.fields(type_))
+            elif kind == "Enum":
+                # 此处只判定可能性，实际清理仍只访问当前标签选中的负载。
+                needed = any(self.needs_drop(t) for _, ts in self.variants(type_) for t in ts)
+            else:
+                # String 等运行库资源和未知类型都保守地保留清理。
+                needed = True
+        self.drop_requirements[type_] = needed
+        return needed
+
     def resource_paths(self, type_, path=()):
-        if self.checker.copyable(type_) or type_.name == "ptr":
+        if not self.needs_drop(type_):
             return []
         result = [path]
         for name, field_type in self.fields(type_):
@@ -543,7 +600,7 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         普通结构体的部分移动由 Slot.flags 管理；枚举载荷只允许整体分流，
         因此这里的嵌套对象始终完整，不需要另一套部分移动标记。
         """
-        if self.checker.copyable(type_) or type_.name == "ptr":
+        if not self.needs_drop(type_):
             return
         if type_ == STRING:
             self.line(f"xe_string_drop(&({code}));")
@@ -799,6 +856,10 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
             left = node["right"] if node["operator"] == ">>" else node["left"]
             right = node["left"] if node["operator"] == ">>" else node["right"]
             target = self.expression(left)
+            # A return in a selector leaves no destination. In particular,
+            # do not try to take its address or run the right-hand side.
+            if target.type == NEVER:
+                return True
             # For ordinary places, preserve the original address before RHS
             # evaluation (notably when it is reached through a pointer).  An
             # indexed place instead keeps its evaluated base/index expressions,
@@ -970,6 +1031,8 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
             if name in self.global_slots:
                 return self.lookup(name, node)
             if name in self.checker.functions:
+                if type_.name == CODE_SIGNATURE:
+                    return CValue(self.function_name(name), type_)
                 return self.temp(type_, self.function_name(name))
             if name in self.checker.constants:
                 # Prelude functions never override a user-defined value.
@@ -1001,6 +1064,8 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
             return self.expression(node["expression"], expected)
         if kind == "AnonymousFunction":
             return self.anonymous_function(node, type_)
+        if kind == "Composition":
+            return self.composition_environment(node, type_)
         if kind == "Cast":
             value = self.expression(node["operand"])
             if value.type == NEVER:
@@ -1009,14 +1074,23 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 self.fail(node, "checked/wrap 数值转换尚未接入 C 后端")
             return self.temp(type_, f"({self.ctype(type_)})({value.code})")
         if kind == "Borrow":
+            function_name = self.checker.code_addresses.get(id(node))
+            if function_name is not None:
+                return self.temp(type_, f"&{self.function_name(function_name)}")
             value = self.expression(node["operand"])
             if value.type == NEVER:
                 return value
+            if value.type.name == CODE_SIGNATURE:
+                return self.temp(type_, value.code)
             return self.temp(type_, f"&({value.code})")
         if kind == "Dereference":
             value = self.expression(node["operand"])
             if value.type == NEVER:
                 return value
+            if type_.name == CODE_SIGNATURE:
+                # C has no storable code object. Keep its entry address in
+                # code form until the Xe caller uses it or takes its address.
+                return CValue(value.code, type_)
             return CValue(f"*({value.code})", type_)
         if kind == "FieldAccess":
             value = self.expression(node["object"])
@@ -1096,7 +1170,7 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 signature_type = self.checker.expression_types.get(id(handler["target"]))
                 if signature_type and signature_type.name == "ptr":
                     signature_type = signature_type.args[0]
-                if signature_type and signature_type.name in {"fn", "closure"} and len(signature_type.args) > 1:
+                if signature_type and signature_type.name in {"fn", "closure", CODE_SIGNATURE} and len(signature_type.args) > 1:
                     input_type = signature_type.args[0]
             if input_type is None and type_.name in NUMERIC:
                 input_type = type_
@@ -1365,11 +1439,13 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 if value.type == NEVER:
                     return value
                 values.append(self.argument(value))
-            result = self.temp(type_, f"({self.ctype(type_)}){{.tag = {tag}}}")
+            # 负载求值可能提前退出。等所有量都已就绪，再一起构造标签和
+            # 活动字段。C 初始化式只读取已求好的临时量，不依赖求值顺序。
+            members = [f".tag = {tag}"]
             for index, value in enumerate(values):
                 self.transfer(value)
-                self.line(f"{self.payload_code(result.code, name, index)} = {value.code};")
-            return result
+                members.append(f".{payload_field(name, index)} = {value.code}")
+            return self.temp(type_, f"({self.ctype(type_)}){{{', '.join(members)}}}")
         self.fail(node, "后端找不到枚举变体")
 
     def unwrap(self, node, type_, propagate=False, message=None, operand=None):
@@ -1647,9 +1723,8 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                     for name, test in reversed(list(zip(plan.tags[:-1], tests[:-1]))):
                         chosen = self.payload_code(subject.code, name, position)
                         address = f"(({test}) ? &({chosen}) : ({address}))"
-                    # Select an address, not eagerly evaluated payload values.
-                    # This is important for a common resource type whose other
-                    # variant fields have never been initialized.
+                    # Only the member selected by the tag is active, even when
+                    # several variants share a payload type and storage.
                     payloads.append(CValue(f"*({address})", payload_type))
                 if any(not self.checker.copyable(payload.type) for payload in payloads):
                     payloads = [self.argument(payload) for payload in payloads]
@@ -1718,6 +1793,77 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
             self.pending_functions.append((name, signature))
         return self.temp(type_, self.anonymous_names[key])
 
+    def composition_environment(self, node, type_):
+        info = self.checker.compositions.get(type_)
+        if info is None:
+            self.fail(node, "复合式缺少已检查的阶段计划")
+        if not self.fields(type_):
+            return self.temp(type_, "0")
+        slot = self.storage(type_, "composition")
+        # Save each capture immediately. A later operand can change a source
+        # box before this environment is complete.
+        for stage in info.stages:
+            if stage.capture is None:
+                continue
+            value = self.expression(stage.node)
+            if value.type == NEVER:
+                return value
+            self.line(f"{self.field_code(slot.name, (stage.capture,))} = {value.code};")
+        for flag in slot.flags.values():
+            self.line(f"{flag} = true;")
+        self.initialized(slot)
+        return self.value(slot)
+
+    def composition_runner(self, type_):
+        pending = [type_]
+        while pending:
+            current = pending.pop()
+            if current in self.composition_runners:
+                continue
+            dependencies = [stage.closure for stage in self.checker.compositions[current].stages
+                            if stage.closure is not None and stage.closure not in self.composition_runners]
+            if dependencies:
+                # Captured closures were constructed earlier, so these
+                # dependencies form a DAG even for long chains of bindings.
+                pending.append(current)
+                pending.extend(reversed(dependencies))
+                continue
+            self.emit_composition_runner(current)
+        return self.composition_runners[type_][0]
+
+    def emit_composition_runner(self, type_):
+        info = self.checker.compositions[type_]
+        name = self.fresh("composition_call")
+        inputs = [f"xe_input_{index}" for index in range(len(type_.args) - 1)]
+        parameters = [f"{self.ctype(parameter)} {input_name}"
+                      for parameter, input_name in zip(type_.args[:-1], inputs)]
+        if self.fields(type_):
+            parameters.insert(0, f"const {self.ctype(type_)} *xe_environment")
+        result = self.ctype(type_.args[-1])
+        lines = [f"static {result} {name}({', '.join(parameters)}) {{"]
+        for position, index in enumerate(info.order):
+            stage = info.stages[index]
+            arguments = inputs
+            if stage.function is not None:
+                callee = self.function_name(stage.function)
+            elif stage.closure is not None:
+                callee = self.composition_runners[stage.closure][0]
+                if self.fields(stage.closure):
+                    assert stage.capture is not None
+                    arguments = [f"&xe_environment->{identifier(stage.capture)}", *inputs]
+            else:
+                assert stage.capture is not None
+                callee = f"xe_environment->{identifier(stage.capture)}"
+            call = f"({callee})({', '.join(arguments)})"
+            if position == len(info.order) - 1:
+                lines.append(f"    return {call};")
+            else:
+                intermediate = f"xe_stage_result_{position}"
+                lines.append(f"    {self.ctype(stage.result)} {intermediate} = {call};")
+                inputs = [intermediate]
+        lines.append("}")
+        self.composition_runners[type_] = (name, "\n".join(lines))
+
     def closure_function(self, type_, owning):
         """生成隐藏环境参数；共享/可写调用复用同一非拥有实现。
 
@@ -1743,6 +1889,10 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         尤其实参可能修改捕获状态，调用必须读同一环境里的最新状态，不能先
         偷复制一份环境。临时闭包仍由创建它的作用域拥有并负责清理。
         """
+        if value.type.name == CODE_SIGNATURE:
+            return self.temp(ptr(value.type), value.code)
+        if value.type in self.checker.compositions and not self.fields(value.type):
+            return value  # No runtime environment needs to be passed.
         mode = getattr(self.checker, "closure_call_modes", {}).get(id(node))
         if value.type.name == "closure" and mode in {"readonly", "mutable"}:
             receiver_type = ptr(value.type, mode == "mutable")
@@ -1750,9 +1900,11 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
         return self.argument(value)
 
     def invoke_function_value(self, function, node, nodes=None, values=None):
+        if function.type == NEVER:
+            return function
         pointer = function.type.name == "ptr"
         callable_type = function.type.args[0] if pointer else function.type
-        if callable_type.name not in {"fn", "closure"}:
+        if callable_type.name not in {"fn", "closure", CODE_SIGNATURE}:
             self.fail(node, "此值没有已验证的函数或闭包调用类型")
         if values is None:
             assert nodes is not None
@@ -1764,6 +1916,14 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 values.append(self.argument(value))
         for value in values:
             self.transfer(value)
+        if callable_type in self.checker.compositions:
+            arguments = [value.code for value in values]
+            if self.fields(callable_type):
+                if not pointer:
+                    self.fail(node, "复合闭包调用缺少只读环境地址")
+                arguments.insert(0, function.code)
+            name = self.composition_runner(callable_type)
+            return self.temp(callable_type.args[-1], f"{name}({', '.join(arguments)})")
         if callable_type.name == "closure":
             name = self.closure_function(callable_type, owning=not pointer)
             if not pointer:
@@ -1775,7 +1935,7 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                          f"({callee})({', '.join(value.code for value in values)})")
 
     def call(self, node):
-        callee = node["callee"]
+        callee = ungroup(node["callee"]) if current_profile() == "core" else node["callee"]
         if id(node) not in self.checker.call_targets:
             owner = None
             member = None
@@ -2484,6 +2644,7 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 continue
             cname = self.ctype(layout)
             forwards.append(f"typedef struct {cname} {cname};")
+        composition_bodies = [body for _, body in self.composition_runners.values()]
         return ("/* Generated by Xe bootstrap C backend. Do not edit. */\n" + runtime + "\n" +
                 "\n".join(forwards) + "\n" + "\n".join(self.function_typedefs.values()) + "\n" +
                 "\n\n".join(self.definitions.values()) + "\n\n" +
@@ -2493,7 +2654,8 @@ class CBackend(GlobalBackend, SyncBackend, ContainerBackend):
                 "\n".join(prototypes + container_prototypes + thread_prototypes) + "\n\n" +
                 "\n".join(global_declarations) + "\n\n" +
                 "\n".join(global_definitions) + "\n\n" +
-                "\n\n".join(container_bodies + thread_bodies) + "\n\n" + "\n".join(self.lines) + "\n")
+                "\n\n".join(container_bodies + thread_bodies + composition_bodies) + "\n\n" +
+                "\n".join(self.lines) + "\n")
 
 
 def lower_to_c(text, filename="<input>", check_borrows=True, warnings=None):

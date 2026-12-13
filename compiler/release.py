@@ -45,7 +45,7 @@ PUBLIC_MARKDOWN = frozenset({
     "README.md", "RELEASE.md", "CHANGELOG.md",
     "examples/README.md", "examples/core/README.md", "examples/dependency-planner/README.md",
     "docs/README.md", "docs/language.md", "docs/getting-started.md", "docs/cli.md",
-    "docs/support.md", "docs/releases.md", "docs/documentation.md",
+    "docs/support.md", "docs/releases.md", "docs/documentation.md", "docs/function-composition.md",
     "docs/language/01-first-program.md", "docs/language/02-basic-types.md",
     "docs/language/03-functions-and-control-flow.md", "docs/language/04-boxes-and-values.md",
     "docs/language/05-pointers.md", "docs/language/06-copy-and-move.md",
@@ -79,7 +79,8 @@ REQUIRED_FILES = PUBLIC_MARKDOWN | frozenset({
     "LICENSE", "NOTICE", "docs/README.md", "docs/language.md", "docs/getting-started.md",
     "docs/cli.md", "docs/support.md", "docs/releases.md", "docs/documentation.md",
     "examples/core/main.xe", "examples/core/structs.xe", "examples/core/resource-arrays.xe",
-    "examples/core/generics.xe", "examples/core/access.xe",
+    "examples/core/generics.xe", "examples/core/access.xe", "examples/core/composition.xe",
+    "examples/core/execution-order.xe",
     "examples/README.md", "examples/core/README.md", "examples/dependency-planner/main.xe",
     "examples/dependency-planner/README.md",
     "compiler/__init__.py", "compiler/__main__.py", "compiler/version.py",
@@ -506,6 +507,8 @@ def smoke_archive(archive_path: Path, *, cc: str = "cc", language_profile: str =
             ("resource-arrays", "pair\npair\ndone\n"),
             ("generics", "42 owned 7\n"),
             ("access", "40 99 99\n"),
+            ("execution-order", "array 99 20 index 1\nviews 42 42\ncall 4 pipe 6\n"),
+            ("composition", "regular 42 sale 22\nsaved 42 qualifies true\n"),
         )
         for example, expected in examples:
             source = str(unpacked / "examples/core" / f"{example}.xe")
@@ -530,10 +533,22 @@ def smoke_archive(archive_path: Path, *, cc: str = "cc", language_profile: str =
         # executed. Keep ASan/UBSan and their default leak detection intact.
         sanitized = run("run-core-resource-arrays-sanitized", [
             "run", str(unpacked / "examples/core/resource-arrays.xe"), "--cc", compiler,
-            "--sanitize", "-o", str(outside / "core resources sanitized")],
+            "--strict-lifetimes", "--sanitize", "-o", str(outside / "core resources sanitized")],
             stdout="pair\npair\ndone\n")
         if sanitized.stderr:
             raise ReleaseError("Core sanitizer 验收有诊断：\n" + sanitized.stderr)
+        # This program is checked only. It must never be built or executed.
+        risk = outside / "lifetime-risk.xe"
+        risk.write_text("fn main()->Unit{let x:i32=1;let p:i32@=x@;let q:i32@@=p@;"
+                        "let y:i32 << x;let n:i32=q##;}", encoding="utf-8")
+        for label, flags, status, severity in (
+            ("warn-lifetime", [], 0, "warning"),
+            ("reject-strict-lifetime", ["--strict-lifetimes"], 1, "error"),
+        ):
+            checked = run(label, ["check", str(risk), "--message-format=json", *flags], status=status)
+            diagnostics = json.loads(checked.stderr).get("diagnostics", [])
+            if [(d.get("severity"), d.get("code")) for d in diagnostics] != [(severity, "XE-PTR-0002")]:
+                raise ReleaseError(f"解包后生命周期诊断不符合预期：{label}")
         rejected_sources = (
             ("reject-semantic-error", "fn main()->Unit{let value:i32=missing;}", "XE-CORE-0001"),
             ("reject-syntax-error", "fn main()->Unit{let value:i32=;}", "XE-PARSE-0001"),

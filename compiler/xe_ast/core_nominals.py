@@ -85,7 +85,9 @@ class NominalSurface:
                     a.fail(field, "字段pub规则尚未接入")
                 if field_name in self.structs[name]:
                     a.contract(field, f"字段 {field_name} 重复", "XE-FIELD-0001")
-                self.structs[name][field_name] = a.type(field["type"])
+                field_type = a.type(field["type"])
+                a.check_data_element(field["type"], field_type)
+                self.structs[name][field_name] = field_type
 
         for item in implementations:
             if item["trait"] is not None:
@@ -182,7 +184,7 @@ class NominalSurface:
     def call(self, node: Node, receiver: "_Type") -> tuple[tuple["_Type", ...], "_Type"]:
         a = self.a
         base = receiver.target if receiver.name == "ptr" else receiver
-        name = a.name(node["callee"], "field")
+        name = a.name(a.ungroup(node["callee"]), "field")
         signature = self.methods.get((base.name, name)) if base else None
         if signature is None:
             a.fail(node, "未找到已接入struct的具名方法", implemented=True)

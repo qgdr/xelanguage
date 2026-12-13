@@ -42,11 +42,10 @@ class Lexer:
 
     def scan(self) -> list[Token]:
         text, size, i = self.source.text, len(self.source.text), 0
-        # The accepted access delimiters are not aliases for comparisons. Keep
-        # the archived table unchanged so selecting legacy cannot silently
-        # acquire a new grammar (or accidentally enable tuple prototypes).
+        # Core access and composition punctuation have their own tokens. Keep
+        # the archived table so selecting legacy retains its historical grammar.
         symbols = SYMBOLS if current_profile() == "legacy" else sorted(
-            [*SYMBOLS, "⟦", "⟧", "⟨", "⟩", "=>"], key=len, reverse=True)
+            [*SYMBOLS, "⟦", "⟧", "⟨", "⟩", "=>", "∘>", "<∘", "⊑"], key=len, reverse=True)
         while i < size:
             char = text[i]
             if char.isspace():

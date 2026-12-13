@@ -12,6 +12,9 @@ STANDARD = {"String", "File", "io::Error", "ConversionError", "AllocError", "Arr
 # Not a source identifier, and not a '$T' generic variable. Internal capabilities
 # must never steal an ordinary user struct/alias name in the legacy profile.
 VIEW_NAME = "<coordinate-view>"
+# A code location has a signature but cannot be laid out as a data object.
+# Its address is still an ordinary pointer quantity with exactly one @.
+CODE_SIGNATURE = "<code-signature>"
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,10 @@ class Type:
     unsafe: bool = field(default=False, compare=False)
 
     def __str__(self) -> str:
+        if self.name == CODE_SIGNATURE:
+            parameters, result = self.args[:-1], self.args[-1]
+            inputs = str(parameters[0]) if len(parameters) == 1 else f"({', '.join(map(str, parameters))})"
+            return f"Fn[{inputs} -> {result}]"
         if self.name == VIEW_NAME:
             # The view capability's source spellings are now reviewed. Its tag
             # remains separate from a legacy user's nominal type named View.

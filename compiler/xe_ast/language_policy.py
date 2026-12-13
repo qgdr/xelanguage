@@ -9,11 +9,30 @@ from contextvars import ContextVar
 
 _PROFILE: ContextVar[str] = ContextVar("xe_language_profile", default="core")
 _PROFILES = frozenset({"core", "legacy"})
+_STRICT_LIFETIMES: ContextVar[bool] = ContextVar("xe_strict_lifetimes", default=False)
 
 
 def current_profile() -> str:
     """Return the explicitly selected profile, defaulting to the reviewed core."""
     return _PROFILE.get()
+
+
+def strict_lifetimes() -> bool:
+    """Whether lifetime risks must stop the current Core compilation."""
+    return _STRICT_LIFETIMES.get()
+
+
+@contextmanager
+def lifetime_policy(strict: bool | None) -> Iterator[None]:
+    """An omitted option inherits the caller's policy, including nested emit-c."""
+    if strict is None:
+        yield
+        return
+    token = _STRICT_LIFETIMES.set(strict)
+    try:
+        yield
+    finally:
+        _STRICT_LIFETIMES.reset(token)
 
 
 @contextmanager

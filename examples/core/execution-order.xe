@@ -1,0 +1,29 @@
+// 逐行跟踪三个量：要写入的坐标、元素中保存的整数、要调用的入口地址。
+fn inc(n: i32) -> i32 { n + 1 }
+fn twice(n: i32) -> i32 { n * 2 }
+
+fn main() -> Unit {
+    let[mut] values: Array[i32, 2] = [10, 20];
+    let[mut] i: usize = 0;
+
+    // 先确定坐标 0。右侧改变 i，不会重新计算已经取得的坐标。
+    values⟦i⟧ = {
+        i = 1;
+        99
+    };
+    println("array {} {} index {}", values⟦0⟧, values⟦1⟧, i);
+
+    // copy 和 moved 各有一份描述符，二者都定位到 values 的元素。
+    let original: View[i32@] = values⟨..⟩[@];
+    let copy: View[i32@] = original;
+    let moved: View[i32@] << original;
+    values⟦0⟧ = 42;
+    println("views {} {}", copy⟦0⟧#, moved⟦0⟧#);
+
+    // 普通调用先读入口地址。管道先计算左侧输入。
+    let[mut] fp: Fn[i32 -> i32]@ = inc@;
+    let called: i32 = fp({ fp = twice@; 3 });
+    fp = inc@;
+    let piped: i32 = { fp = twice@; 3 } |> fp;
+    println("call {} pipe {}", called, piped);
+}

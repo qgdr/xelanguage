@@ -176,6 +176,28 @@ class GrammarReaderTests(LegacyTestCase):
             "string-token", "char-token", "byte-token",
         })
 
+    def test_composition_has_its_own_tier_and_does_not_extend_branch_targets(self):
+        path = private_document("docs/spec/grammar.ebnf")
+        rules = GrammarReader(path.read_text(encoding="utf-8")).read().rules
+
+        def names(rule):
+            return {token.value for token in rules[rule] if token.kind == "name"}
+
+        def terminals(rule):
+            return [token.value for token in rules[rule] if token.kind == "terminal"]
+
+        self.assertIn("composition-binding", names("statement"))
+        self.assertEqual(terminals("composition-binding"), ["let", "⊑", "=", "<<", ";"])
+        for name in ("code-signature", "composition-signature"):
+            self.assertIn("signature-inputs", names(name))
+        self.assertEqual(terminals("signature-inputs"), ["(", ",", ")"])
+        self.assertIn("composition-expression", names("multiplicative-expression"))
+        self.assertEqual(names("composition-expression"), {"cast-expression"})
+        self.assertIn("pipe-target", names("simple-pipeline"))
+        self.assertNotIn("pipe-target", names("handler"))
+        for name in ("composition-expression", "pipe-target"):
+            self.assertEqual(terminals(name), ["∘>", "∘>", "<∘", "<∘"])
+
     def test_type_union_spellings_share_a_rule_below_postfix_type_suffixes(self):
         # These are structural assertions about the document formula, not an
         # alternate parser or evidence that production Xe accepts union types.

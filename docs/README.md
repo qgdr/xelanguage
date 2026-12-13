@@ -10,6 +10,7 @@
 | --- | --- |
 | [快速开始](getting-started.md) | 安装环境，运行第一个程序 |
 | [Xe 语言手册](language.md) | 依次学习语法和内存模型 |
+| [函数地址与复合调用](function-composition.md) | 学习入口地址、函数链和捕获如何对应到底层存储 |
 | [命令行工具](cli.md) | 查询编译和运行命令 |
 | [Core Preview 1 支持范围](support.md) | 判断某项功能是否可用 |
 | [版本与兼容](releases.md) | 了解版本、兼容和分发内容 |

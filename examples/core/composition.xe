@@ -1,0 +1,21 @@
+// 结算时用单价和数量计算小计，再加运费。
+type Pricing = Fn[(i32, i32) -> i32]@;
+
+fn regular(price: i32, count: i32) -> i32 { price * count }
+fn half_price(price: i32, count: i32) -> i32 { regular(price, count) / 2 }
+fn add_shipping(subtotal: i32) -> i32 { subtotal + 2 }
+fn reaches_threshold(total: i32) -> bool { total >= 40 }
+
+fn main() -> Unit {
+    let[mut] pricing: Pricing = regular@;
+    let quote ⊑ FnCp[(i32, i32) -> i32] = pricing ∘> add_shipping;
+    let saved ⊑ FnCp[(i32, i32) -> i32] = quote;
+
+    // 改用半价。已有的报价函数和副本仍保存原价入口。
+    pricing = half_price@;
+    let sale ⊑ FnCp[(i32, i32) -> i32] = add_shipping <∘ pricing;
+    let qualifies ⊑ FnCp[(i32, i32) -> bool] = saved ∘> reaches_threshold;
+
+    println("regular {} sale {}", quote(10, 4), sale(10, 4));
+    println("saved {} qualifies {}", saved(10, 4), qualifies(10, 4));
+}

@@ -7,7 +7,7 @@
 """
 import ast as python_ast
 import math
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn
 
 from .language_policy import current_profile
 from .lexer import Lexer, Token
@@ -17,6 +17,9 @@ Node = dict[str, Any]
 # 比较链单独处理；普通二元运算使用左结合（右侧阈值 +1）。
 BINARY = {"or": 40, "and": 50, "bitor": 62, "bitxor": 63, "bitand": 64, "+": 70, "-": 70,
           "bitshl": 66, "bitshr": 66, "*": 80, "/": 80, "%": 80}
+COMPOSITION = {"∘>", "<∘"}
+COMPOSITION_PRECEDENCE = 85
+SIGNATURES = {"Fn": "CodeSignature", "FnCp": "CompositionSignature"}
 COMPARE = {"<", "<=", ">", ">=", "==", "!="}
 LITERALS = {"INTEGER", "FLOAT", "STRING", "CHAR", "BYTE", "true", "false", "unit"}
 PATH_START = {"IDENT", "self", "crate", "super"}
@@ -189,6 +192,57 @@ class Parser:
         self.expect("}")
         return self.node("SetType", start, members=members)
 
+    def signature_parameter_list(self) -> bool:
+        """Recognize `(A, B) ->` without parsing `(A)` twice in generic types."""
+        if self.current.kind != "(":
+            return False
+        depth = 1
+        for index in range(self.index + 1, len(self.tokens)):
+            kind = self.tokens[index].kind
+            if kind == "(":
+                depth += 1
+            elif kind == ")":
+                depth -= 1
+                if depth == 0:
+                    return self.tokens[index + 1].kind == "->"
+        return False
+
+    def named_type(self, start: int) -> Node:
+        path = self.path()
+        if not self.accept("["):
+            return self.node("NamedType", start, path=path, arguments=[])
+        if self.current.kind == "]":
+            self.error("类型参数附件不能为空")
+
+        def argument() -> Node:
+            return self.literal() if self.current.kind == "INTEGER" else self.type()
+
+        parts = path["parts"]
+        signature = SIGNATURES.get(parts[0]) if current_profile() == "core" and len(parts) == 1 else None
+        if signature is not None and self.signature_parameter_list():
+            self.expect("(")
+            parameters = self.separated(")", self.type)
+            if not parameters:
+                self.error("当前函数签名至少需要一个参数类型", "Unit 仍是一个参数")
+            self.expect(")")
+            self.expect("->")
+        else:
+            parameters = self.separated("]", argument)
+            # The arrow must be at this bracket level. For example, the arrow
+            # in Fn[fn(i32) -> i32] belongs to its ordinary type argument.
+            if signature is None or self.current.kind != "->":
+                self.expect("]")
+                return self.node("NamedType", start, path=path, arguments=parameters)
+            if len(parameters) != 1:
+                self.error("多参数函数签名必须把参数列表放在圆括号内", "例如 Fn[(i32, bool) -> i32]")
+            if parameters[0]["kind"] == "Literal":
+                self.error("函数签名参数需要类型", "例如 Fn[i32 -> i32]")
+            self.take()
+
+        result = self.type()
+        self.expect("]")
+        return self.node(signature, start, parameters=parameters, result=result)
+
     def postfix_type(self) -> Node:
         """Suffixes bind more tightly than either spelling of type union.
 
@@ -226,15 +280,7 @@ class Parser:
               and self.peek().kind == "{"):
             node = self.finite_type()
         else:
-            path = self.path()
-            arguments = []
-            if self.accept("["):
-                arguments = self.separated(
-                    "]", lambda: self.literal() if self.current.kind == "INTEGER" else self.type())
-                if not arguments:
-                    self.error("类型参数附件不能为空")
-                self.expect("]")
-            node = self.node("NamedType", start, path=path, arguments=arguments)
+            node = self.named_type(start)
         while self.current.kind in {"@", "?", "["}:
             if self.current.kind == "[":
                 # This is a reviewed attachment to the *view capability*,
@@ -567,13 +613,17 @@ class Parser:
                     continue
                 name = self.expect("IDENT").text
                 annotation = self.type() if self.accept(":") else None
+                bound = self.type() if annotation is None and self.accept("⊑") else None
                 operator, value = None, None
                 if self.current.kind in {"=", "<<"}:
                     operator = self.take().kind
                     value = self.expression()
+                elif bound is not None:
+                    self.error("上界声明需要初始化式", "例如 let h ⊑ FnCp[i32 -> i32] = f ∘> g;")
                 self.expect(";")
                 statements.append(self.node("Binding", begin, name=name, mutable=mutable,
-                                            type=annotation, operator=operator, value=value))
+                                            type=annotation, operator=operator, value=value,
+                                            **({"bound": bound} if bound is not None else {})))
                 continue
             if self.current.kind in {"return", "break", "continue"}:
                 kind = self.take().kind
@@ -910,6 +960,9 @@ class Parser:
                     operands.append(self.expression(61, allow_struct))
                 left = self.node("ComparisonChain", begin, operands=operands, operators=operators)
                 continue
+            if kind in COMPOSITION and COMPOSITION_PRECEDENCE >= minimum:
+                left = self.composition(left, lambda: self.expression(COMPOSITION_PRECEDENCE + 1, allow_struct))
+                continue
             if kind in BINARY and BINARY[kind] >= minimum:
                 binding = BINARY[kind]
                 operator = self.take().kind
@@ -925,7 +978,7 @@ class Parser:
                 continue
             if kind == "|>" and 20 >= minimum:
                 self.take()
-                left = self.node("Pipeline", begin, input=left, handler=self.handler())
+                left = self.node("Pipeline", begin, input=left, handler=self.pipe_handler())
                 continue
             if kind == "?" and 10 >= minimum:
                 if left["kind"] == "Branch":
@@ -935,16 +988,64 @@ class Parser:
             break
         return left
 
+    def composition(self, first: Node, operand: Callable[[], Node]) -> Node:
+        # Each operand is already at tighter precedence or a grouped subchain.
+        # Collect the entire level before folding so a mixed direction cannot
+        # be hidden in the rhs by the reverse operator's right associativity.
+        operator = self.current.kind
+        operands = [first]
+        while self.current.kind in COMPOSITION:
+            if self.current.kind != operator:
+                self.error("混合复合方向需要括号", "例如 (f ∘> g) <∘ h")
+            self.take()
+            operands.append(operand())
+
+        def combine(left: Node, right: Node) -> Node:
+            return self.source.node("Composition", self.start(left), right["span"]["end"]["offset"],
+                                    operator=operator, left=left, right=right)
+
+        if operator == "∘>":
+            result = operands[0]
+            for right in operands[1:]:
+                result = combine(result, right)
+        else:
+            result = operands[-1]
+            for left in reversed(operands[:-1]):
+                result = combine(left, result)
+        return result
+
     def can_start_expression(self) -> bool:
         return self.current.kind in (LITERALS | PATH_START |
             {"None", "(", "[", "{", "tuple", "fn", "if", "while", "for", "unsafe", "not", "bitnot", "+", "-"})
+
+    def bracket_argument(self) -> Node:
+        """附件中 Fn 的本层箭头标识签名，仍用普通类型文法检查参数与指针。"""
+        offset = 0
+        while self.peek(offset).kind == "(":
+            offset += 1
+        if (current_profile() == "core" and self.peek(offset).text in SIGNATURES
+                and self.peek(offset + 1).kind == "["):
+            depth = 1
+            for index in range(self.index + offset + 2, len(self.tokens)):
+                kind = self.tokens[index].kind
+                if kind in {"[", "(", "{"}:
+                    depth += 1
+                elif kind in {"]", ")", "}"}:
+                    depth -= 1
+                    if not depth:
+                        break
+                elif depth == 1 and kind == "->":
+                    # Once identified, a bad signature must keep its type
+                    # diagnostic. Retrying as a value would hide the cause.
+                    return self.type()
+        return self.expression()
 
     def bracket_arguments(self) -> list[Node]:
         """共享 [] 附件解析；普通表达式与管道目标使用完全相同的类型附件。"""
         self.expect("[")
         self.attachment_depth += 1
         try:
-            arguments = self.separated("]", self.expression)
+            arguments = self.separated("]", self.bracket_argument)
         finally:
             self.attachment_depth -= 1
         if not arguments:
@@ -980,6 +1081,20 @@ class Parser:
             self.error("单点定位附件只允许一个 mut，后面需要 ]")
         self.expect("]")
         return self.node("AccessModifier", self.start(target), target=target, modifiers=[node])
+
+    def pipe_handler(self) -> Node:
+        handler = self.handler()
+        if handler["kind"] != "FunctionTarget" or self.current.kind not in COMPOSITION:
+            return handler
+
+        def stage() -> Node:
+            target = self.handler()
+            if target["kind"] != "FunctionTarget":
+                self.error("复合阶段需要可调用目标", "例如 value |> f ∘> g")
+            return target["target"]
+
+        target = self.composition(handler["target"], stage)
+        return self.node("FunctionTarget", self.start(handler), target=target)
 
     def handler(self) -> Node:
         """在明确的 handler 位置做有界语法前瞻，不通过函数的类型猜调用含义。"""

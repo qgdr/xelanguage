@@ -11,6 +11,7 @@
 | `./xe doctor --cc gcc` | 检查解释器及C工具链 |
 | `./xe ast 文件 -o 输出` | 输出源码AST JSON，尚不代表程序已通过语义检查 |
 | `./xe check 文件` | 检查名字、类型、初始化、转移及已接入的来源规则 |
+| `./xe check 文件 --strict-lifetimes` | 将指针生命周期风险诊断作为错误处理 |
 | `./xe emit-c 文件 -o 输出.c` | 检查并生成C源码 |
 | `./xe build 文件 --cc gcc -o 程序` | 生成本机可执行文件 |
 | `./xe run 文件 --cc gcc` | 构建后执行 |
@@ -26,6 +27,24 @@
 `--release`采用优化构建，整数溢出和边界失败规则仍相同。
 `--rebuild`跳过可执行文件缓存；`--sanitize`对安全程序启用ASan/UBSan，并保留默认泄漏检测。
 `run --timeout 秒数`限制这次执行时间。生成物默认保存在`target/`。
+
+## 严格生命周期检查
+
+建议在持续集成和准备分发程序时开启。这个选项只对本次命令生效，检查和构建时都可以指定。
+
+```sh
+./xe check examples/core/main.xe --strict-lifetimes
+./xe build examples/core/main.xe --strict-lifetimes --release --cc gcc
+```
+
+`check`、`lint`、`emit-c`、`build`、`run`、`test` 和 `doc` 的 Core 源码检查都接受这个选项。
+也可把它放在子命令之前。`ast` 不进行语义检查，`test --compiler` 运行的是编译器自身的测试，
+两者和旧版 `legacy` 都不能与该选项组合。
+
+默认模式下的 `XE-PTR-0001`、`XE-PTR-0002`、`XE-PTR-0003` 警告在严格模式下会使编译失败。
+错误码和源码位置保持一致。`XE-PTR-0004`（已知短来源逃逸）始终是错误。
+切换模式会重新检查并区分构建缓存。严格检查失败时，`run` 不会执行以前构建的程序。
+它不插入运行时指针检查，也不承诺所有指针访问都安全。见[普通指针](language/05-pointers.md)。
 
 ## 诊断与退出码
 

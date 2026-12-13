@@ -8,6 +8,7 @@
 | --- | --- |
 | [Xelanguage · Core Preview 1](../README.md) | 语言特点、完整短程序和运行入口 |
 | [Xe 语言手册](language.md)及其章节 | 当前可用的语法、资源行为、合法与错误例子 |
+| [函数地址与复合调用](function-composition.md) | 函数入口、复合闭包、多参数签名和实际存储 |
 | [快速开始](getting-started.md)、[命令行工具](cli.md) | 环境、编译、运行和诊断 |
 | [Core Preview 1 支持范围](support.md)、[版本与兼容](releases.md)、[Xe Core Preview 1 发布契约](../RELEASE.md) | 明确的支持边界、平台和兼容政策 |
 | [核心示例](../examples/core/README.md)、[依赖任务规划器](../examples/dependency-planner/README.md) | 可独立运行的程序与较完整项目 |
